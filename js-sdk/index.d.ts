@@ -43,6 +43,35 @@ export interface EncryptFileOptions {
   kem?: 'ml-kem-768' | 'ml-kem-1024';
 }
 
+export type FetchBlockFn = (
+  hash: string,
+  index: number,
+  opts?: { signal?: AbortSignal }
+) => Uint8Array | ArrayBuffer | Promise<Uint8Array | ArrayBuffer>;
+
+export interface CreateReaderOptions {
+  key?: string | Uint8Array;
+  password?: string | Uint8Array;
+  kemPrivateKey?: string | Uint8Array;
+  link?: Record<string, unknown> | null;
+  cacheBlocks?: number;
+  verifyHash?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface AranReader {
+  readonly manifest: AranManifest;
+  readonly size: number;
+  readRange(start?: number, end?: number): Promise<Uint8Array>;
+  readAll(): Promise<Uint8Array>;
+  stream(rangeOpts?: { start?: number; end?: number; signal?: AbortSignal }): ReadableStream<Uint8Array>;
+}
+
+export interface EncryptStreamOptions extends EncryptFileOptions {
+  onBlock?: (hash: string, ciphertext: Uint8Array) => void | Promise<void>;
+  collectBlocks?: boolean;
+}
+
 export interface EncryptFileResult {
   blocks: Map<string, Uint8Array>;
   manifest: AranManifest;
@@ -83,6 +112,20 @@ export function makeEncryptor(
   key?: string | Uint8Array
 ): (plainBytes: Uint8Array, blockSize: number) => Promise<Uint8Array>;
 export function encryptFile(data: Uint8Array, opts?: EncryptFileOptions): Promise<EncryptFileResult>;
+export function encryptStream(
+  readable: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
+  opts?: EncryptStreamOptions
+): Promise<EncryptFileResult>;
+export function createReader(
+  manifest: AranManifest | Record<string, unknown>,
+  fetchBlockFn: FetchBlockFn,
+  opts?: CreateReaderOptions
+): AranReader;
+export function decryptStream(
+  manifest: AranManifest | Record<string, unknown>,
+  fetchBlockFn: FetchBlockFn,
+  opts?: CreateReaderOptions & { start?: number; end?: number }
+): ReadableStream<Uint8Array>;
 export function wrapKey(
   key: string | Uint8Array,
   password: string | Uint8Array,
@@ -133,6 +176,9 @@ export interface AranCoreModule {
   makeDecryptor: typeof makeDecryptor;
   makeEncryptor: typeof makeEncryptor;
   encryptFile: typeof encryptFile;
+  encryptStream: typeof encryptStream;
+  createReader: typeof createReader;
+  decryptStream: typeof decryptStream;
   wrapKey: typeof wrapKey;
   unwrapKey: typeof unwrapKey;
   wrapKeyMLKEM: typeof wrapKeyMLKEM;

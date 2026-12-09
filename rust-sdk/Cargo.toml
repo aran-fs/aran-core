@@ -5,7 +5,12 @@ edition = "2021"
 license = "MIT"
 rust-version = "1.88"
 description = "Core Rust library for the Aran encrypted block-storage ecosystem (.Aran manifests, block ciphers, disk LRU cache, HTTP mirrors, and UDP P2P swarm)"
+readme = "README.md"
+homepage = "https://aran.ivjn.us"
+documentation = "https://docs.rs/aran-core"
 repository = "https://github.com/aran-fs/aran-core"
+keywords = ["aran", "encryption", "aes-gcm", "ml-kem", "p2p"]
+categories = ["cryptography", "filesystem", "network-programming"]
 
 [dependencies]
 aes = "0.8"

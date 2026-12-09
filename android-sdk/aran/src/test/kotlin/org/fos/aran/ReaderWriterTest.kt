@@ -122,10 +122,16 @@ class ReaderWriterTest {
         assertEquals("previous manifest", file.readText())
     }
 
-    @Test fun emptyWritePreservesPreviousManifest() {
+    @Test fun emptyWriteProducesZeroByteSentinelManifest() {
+        val store = store()
         val file = temporary.newFile().apply { writeText("previous") }
-        assertThrows(AranFormatException::class.java) { AranWriter(store()).write(byteArrayOf().inputStream(), file) }
-        assertEquals("previous", file.readText())
+        val manifest = AranWriter(store, options = AranWriteOptions(16)).write(byteArrayOf().inputStream(), file)
+        assertEquals(0L, manifest.size)
+        assertEquals(1, manifest.entries.size)
+        assertEquals(0, manifest.entries.single().dataSize)
+        val reader = AranReader.openLocal(file, store)
+        assertArrayEquals(byteArrayOf(), reader.readRange(0, 16))
+        assertEquals(0L, reader.copyTo(ByteArrayOutputStream()))
     }
 
     @Test fun failedManifestPublicationRetainsDestinationAndCleansTemporary() {

@@ -33,7 +33,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node test/aes.test.mjs && node test/keywrap.test.mjs && node test/normalize.test.mjs && node test/encrypt.test.mjs"
+    "test": "node test/aes.test.mjs && node test/keywrap.test.mjs && node test/normalize.test.mjs && node test/encrypt.test.mjs && node test/vectors.test.mjs"
   },
   "engines": {
     "node": ">=18"

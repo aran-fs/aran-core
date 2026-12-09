@@ -1,6 +1,6 @@
 """Aran Core Python SDK — reference .Aran engine, FIPS 203 ML-KEM, and UDP P2P swarm."""
 
-from . import engine, mlkem, p2p
+from . import engine, mlkem, p2p, sources
 from .engine import (
     AranBlockDefine,
     AranFileDefine,
@@ -24,17 +24,29 @@ from .engine import (
     wrap_key,
     wrap_key_mlkem,
 )
+from .sources import (
+    BlockSource,
+    FallbackBlockSource,
+    HttpBlockSource,
+    LocalBlockStore,
+    P2PBlockSource,
+)
 
 __all__ = [
     "AranBlockDefine",
     "AranFileDefine",
     "BlockMissingError",
+    "BlockSource",
+    "FallbackBlockSource",
+    "HttpBlockSource",
     "KEY_WRAP_CIPHER",
     "KEY_WRAP_ITERATIONS",
     "KEY_WRAP_KDF",
     "KEY_WRAP_KEM_DEFAULT",
     "KEY_WRAP_KEM_KDF",
     "KEY_WRAP_SUPPORTED_KEMS",
+    "LocalBlockStore",
+    "P2PBlockSource",
     "SUPPORTED_METHODS",
     "decrypt_block",
     "encrypt_block",
@@ -45,6 +57,7 @@ __all__ = [
     "p2p",
     "resolve_key",
     "save_block",
+    "sources",
     "unwrap_key",
     "unwrap_key_mlkem",
     "validate_block_hash",

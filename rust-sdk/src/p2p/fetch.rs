@@ -155,6 +155,7 @@ pub struct BlockFetch<'a> {
     next_probe: Instant,
     solo: Option<usize>,
     blame: Vec<usize>,
+    blame_contributors: usize,
     losses: usize,
     loops: usize,
 }
@@ -204,6 +205,7 @@ impl<'a> BlockFetch<'a> {
             next_probe: now,
             solo: None,
             blame: Vec::new(),
+            blame_contributors: 0,
             losses: 0,
             loops: 0,
         }
@@ -622,6 +624,10 @@ impl<'a> BlockFetch<'a> {
             ".Aran P2P block reassembled"
         );
         if super::super::cipher::hash(&self.buffer) == self.hash {
+            if self.solo.is_some() && self.blame_contributors == 2 && self.blame.len() == 1 {
+                let culprit = self.blame[0];
+                self.ban(culprit);
+            }
             let mut contributions = Vec::new();
             for peer in &self.peers {
                 if peer.contributed > 0 {
@@ -651,6 +657,7 @@ impl<'a> BlockFetch<'a> {
             }
             None if contributors.len() == 1 => self.ban(contributors[0]),
             None => {
+                self.blame_contributors = contributors.len();
                 contributors.sort_by_key(|p| std::cmp::Reverse(self.peers[*p].contributed));
                 self.blame = contributors;
                 self.solo = self.next_blame();

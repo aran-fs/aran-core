@@ -11,6 +11,7 @@ import configparser
 import re
 import secrets
 import stat
+import tempfile
 try:
     from Cryptodome.Cipher import AES
 except ImportError:
@@ -51,15 +52,17 @@ def _config_candidates():
     return [os.path.join(here, "config.ini")]
 
 
-def _load_storage_path(default=r"C:\pms"):
+def _load_storage_path(default=None):
     """Resolve the block/manifest storage directory.
 
     Precedence: the ``FOS_STORAGE_PATH`` environment variable (handy for
     per-deployment overrides, e.g. injected by supervisor), then ``[Storage]
     path`` from the first existing config.ini in :func:`_config_candidates`, then
-    ``default``. Interpolation is disabled so paths (backslashes, ``%``) are taken
-    verbatim.
+    ``default`` (``<tempdir>/aran-pool``). Interpolation is disabled so paths
+    (backslashes, ``%``) are taken verbatim.
     """
+    if default is None:
+        default = os.path.join(tempfile.gettempdir(), "aran-pool")
     env = os.environ.get("FOS_STORAGE_PATH")
     if env:
         return env
@@ -138,26 +141,22 @@ def atomic_write(file_path, data):
                 pass
 
 
-def save_block(data: bytes, file_name: str):
+def save_block(data: bytes, file_name: str, storage_path=None):
     """
     Save a block of data to file.
     :param data:bytes data to save
     :param file_name:str name of file
+    :param storage_path: optional per-call block pool directory (defaults to module ``storage_path``)
     :return: Boolean
     """
-    global storage_path
+    base_dir = globals()["storage_path"] if storage_path is None else os.fspath(storage_path)
     file_name = validate_block_hash(file_name)
     if hashlib.sha1(data).hexdigest().upper() != file_name:
         raise ValueError("block SHA-1 mismatch")
-    file_path = os.path.join(storage_path, file_name)
-    if get_block(file_name) is not None:
+    os.makedirs(base_dir, exist_ok=True)
+    file_path = os.path.join(base_dir, file_name)
+    if get_block(file_name, storage_path=base_dir) is not None:
         return True
-    # rsc = RSCodec(10, 1024 ** 2)
-    # encoded_data = rsc.encode(data)
-    # encoded_file = open(file_path, 'wb')
-    # encoded_file.write(encoded_data)
-    # encoded_file.flush()
-    # encoded_file.close()
     atomic_write(file_path, data)
     return True
 
@@ -169,9 +168,10 @@ DEFAULT_BLOCK_SIZE = 4 * 1024 * 1024
 DEFAULT_KEY = b'Yes,We_Loving_U.'
 
 
-def get_block(file_name: str):
+def get_block(file_name: str, storage_path=None):
+    base_dir = globals()["storage_path"] if storage_path is None else os.fspath(storage_path)
     file_name = validate_block_hash(file_name)
-    file_path = os.path.join(storage_path, file_name)
+    file_path = os.path.join(base_dir, file_name)
     try:
         with open(file_path, "rb") as f:
             st = os.fstat(f.fileno())
@@ -692,7 +692,8 @@ class AranBlockDefine:
     is_ready = False
 
     def __init__(self, block_hash: str = "", block_size: int = 1024 * 1024, method: str = "AES",
-                 key: bytes = b'Yes,We_Loving_U.', data_size: int = 0):
+                 key: bytes = b'Yes,We_Loving_U.', data_size: int = 0,
+                 storage_path=None, block_source=None):
         self._block = bytes()
         self._block_hash = block_hash
         self.block_size = block_size
@@ -703,6 +704,8 @@ class AranBlockDefine:
         self.data_change = False
         self.method = normalize_method(method)
         self.key = key
+        self._storage_path = storage_path
+        self._block_source = block_source
         self.is_ready = False
 
     @property
@@ -791,7 +794,13 @@ class AranBlockDefine:
             self.data_2_block()
         if self.block_change:
             logger.debug("saving block %s", self._block_hash)
-            save_block(self._block, self._block_hash)
+            if self._block_source is not None and hasattr(self._block_source, "put"):
+                try:
+                    self._block_source.put(self._block_hash, self._block)
+                except NotImplementedError:
+                    save_block(self._block, self._block_hash, storage_path=self._storage_path)
+            else:
+                save_block(self._block, self._block_hash, storage_path=self._storage_path)
             self.block_change = False
         return self
 
@@ -830,7 +839,13 @@ class AranBlockDefine:
         elif self._block:
             self.block_2_data()
         elif self._block_hash:
-            block = get_block(self._block_hash)
+            if self._block_source is not None:
+                norm = validate_block_hash(self._block_hash)
+                block = self._block_source.fetch(norm)
+                if block is not None and hashlib.sha1(block).hexdigest().upper() != norm:
+                    raise ValueError(f"block {norm} SHA-1 mismatch from block_source")
+            else:
+                block = get_block(self._block_hash, storage_path=self._storage_path)
             if block is None:
                 raise BlockMissingError(self._block_hash)
             self._block = block
@@ -853,14 +868,17 @@ class AranFileDefine:
     key = b'Yes,We_Loving_U.'
     method = 'AES'
 
-    def __init__(self, key: bytes = b'Yes,We_Loving_U.', method: str = "AES", block_size: int = 1024 * 1024 * 4):
+    def __init__(self, key: bytes = b'Yes,We_Loving_U.', method: str = "AES",
+                 block_size: int = 1024 * 1024 * 4, storage_path=None, block_source=None):
         """
         Initialize an AranFileDefine.
 
-        :param key:        Encryption / decryption key (any bytes).  Default: b'Yes,We_Loving_U.'
-                           For method "RSA" this is a PEM-encoded key (public for encrypt, private for decrypt).
-        :param method:     Cipher method — "AES", "BLOWFISH", "SM4", "RSA", or "NONE".  Default: "AES"
-        :param block_size: Block size in bytes for new files.  Default: 4 MiB
+        :param key:          Encryption / decryption key (any bytes).  Default: b'Yes,We_Loving_U.'
+                             For method "RSA" this is a PEM-encoded key (public for encrypt, private for decrypt).
+        :param method:       Cipher method — "AES", "AES-GCM", "AES-GCM-DET", "BLOWFISH", "SM4", "RSA", or "NONE".
+        :param block_size:   Block size in bytes for new files.  Default: 4 MiB
+        :param storage_path: Optional per-instance block pool directory (avoids mutating module global).
+        :param block_source: Optional :class:`aran_core.sources.BlockSource` for reads/writes.
         """
         self.block_file_info = {}
         self.block_list = []
@@ -868,6 +886,8 @@ class AranFileDefine:
         self.size = 0
         self.file_path = ""
         self.is_change = False
+        self.storage_path = storage_path
+        self.block_source = block_source
         self._default_key = key if key else DEFAULT_KEY
         self._default_method = normalize_method(method if method else "AES")
         self.key = self._default_key
@@ -1009,7 +1029,8 @@ class AranFileDefine:
         self.key = resolved_key
         for block_hash, data_size in parsed_entries:
             block = AranBlockDefine(block_hash=block_hash, block_size=self.block_size,
-                                    data_size=data_size, method=self.method, key=self.key)
+                                    data_size=data_size, method=self.method, key=self.key,
+                                    storage_path=self.storage_path, block_source=self.block_source)
             self.block_list.append(block)
         return self
 
@@ -1036,6 +1057,21 @@ class AranFileDefine:
             block.save()
             self.size += block.data_size
             block_list.append(f"{block.block_hash},{block.data_size}")
+        if not block_list:
+            sentinel = AranBlockDefine(
+                block_size=self.block_size,
+                method=self.method,
+                key=self.key,
+                storage_path=self.storage_path,
+                block_source=self.block_source,
+            )
+            sentinel.data = b"\x00"
+            sentinel.data_2_block()
+            sentinel.data = b""
+            sentinel.data_size = 0
+            sentinel.save()
+            block_list.append(f"{sentinel.block_hash},0")
+            self.size = 0
         logger.debug("saving manifest %s: %d blocks, %d bytes", file_path, len(block_list), self.size)
         self.block_file_info["block_list"] = block_list
         self.block_file_info["block_size"] = self.block_size
@@ -1083,9 +1119,12 @@ class AranFileDefine:
         return b"".join(chunks)
 
     def read(self, size: int = 0):
-        if size:
-            return self.read_range(self.offset, self.offset + size)
-        return self.read_range(self.offset, self.size)
+        if size and size > 0:
+            data = self.read_range(self.offset, self.offset + size)
+        else:
+            data = self.read_range(self.offset, self.size)
+        self.offset += len(data)
+        return data
 
     def write_range(self, start: int, end: int, data: bytes):
         if start > self.size:
@@ -1104,7 +1143,8 @@ class AranFileDefine:
             try:
                 block = self.block_list[block_index]
             except IndexError:
-                block = AranBlockDefine(block_size=self.block_size, method=self.method, key=self.key)
+                block = AranBlockDefine(block_size=self.block_size, method=self.method, key=self.key,
+                                        storage_path=self.storage_path, block_source=self.block_source)
                 self.block_list.append(block)
             if not block.ready():
                 block.warmup()
@@ -1119,7 +1159,10 @@ class AranFileDefine:
         return self
 
     def write(self, data: bytes):
+        if not data:
+            return self
         self.write_range(self.offset, self.offset + len(data), data)
+        self.offset += len(data)
         return self
 
     def seek(self, offset, whence=os.SEEK_SET):

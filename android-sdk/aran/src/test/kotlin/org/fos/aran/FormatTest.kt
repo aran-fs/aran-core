@@ -57,7 +57,9 @@ class FormatTest {
             """{"block_list":["../escape,1"]}""",
             """{"block_list":["$hash,17"],"block_size":16}""",
             """{"block_list":["$hash,1","$hash,1"],"block_size":16}""",
-            """{"block_list":["$hash,0"]}""",
+            """{"block_list":["$hash,16","$hash,0"],"block_size":16}""",
+            """{"block_list":["$hash,0","$hash,16"],"block_size":16}""",
+            """{"block_list":["$hash,0"],"size":1}""",
             """{"block_list":["$hash,1"],"block_size":17}""",
             """{"block_list":["$hash,1"],"block_size":67108880}""",
             """{"block_list":["$hash,1"],"size":2}""",
@@ -90,6 +92,16 @@ class FormatTest {
     @Test fun explicitZeroSizeIsNotTreatedAsAbsent() {
         val manifest = AranManifest.parse("""{"block_list":["$hash,1"],"size":0}""")
         assertEquals(0L, manifest.size)
+        val reader = AranReader(manifest, BlockSource { _, _ -> fail("No block should be fetched"); byteArrayOf() })
+        assertArrayEquals(byteArrayOf(), reader.readRange(0, 16))
+        assertEquals(0L, reader.copyTo(java.io.ByteArrayOutputStream()))
+    }
+
+    @Test fun singleZeroByteSentinelManifestParsesAndReadsEmpty() {
+        val manifest = AranManifest.parse("""{"block_list":["$hash,0"],"block_size":16,"method":"AES-GCM","size":0}""")
+        assertEquals(0L, manifest.size)
+        assertEquals(1, manifest.entries.size)
+        assertEquals(0, manifest.entries.single().dataSize)
         val reader = AranReader(manifest, BlockSource { _, _ -> fail("No block should be fetched"); byteArrayOf() })
         assertArrayEquals(byteArrayOf(), reader.readRange(0, 16))
         assertEquals(0L, reader.copyTo(java.io.ByteArrayOutputStream()))

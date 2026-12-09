@@ -158,4 +158,44 @@ class PqcAeadTest {
             )
         }
     }
+
+    @Test fun wrappedEmbeddingWithoutExplicitKeyGeneratesRandomSecretKey() {
+        val kp = AranMlKem.generateKeyPair(AranMlKemAlgorithm.ML_KEM_768)
+        val payload = "Random key auto-generation security check!".toByteArray()
+
+        // 1. ML-KEM wrap with key = null must generate a fresh random 32-byte key (never DefaultKey)
+        val storeKem = LocalBlockStore(temporary.newFolder())
+        val kemFile = temporary.newFile()
+        val kemManifest = AranWriter(
+            storeKem,
+            AranCredentials.forMlKemWrap(kp.encapsulationKey()),
+            AranEncodingOptions(AranMethod.AES_GCM_DET, 64, KeyEmbedding.WRAPPED)
+        ).write(payload.inputStream(), kemFile)
+        val kemKey = kemManifest.resolveKey(AranCredentials.forMlKemUnwrap(kp.decapsulationSeed()))
+        assertEquals(32, kemKey.size)
+        assertFalse(kemKey.contentEquals(AranCrypto.defaultKey()))
+        assertThrows(AranFormatException::class.java) {
+            AranReader.openLocal(kemFile, storeKem, AranCredentials(AranCrypto.defaultKey())).readRange(0, payload.size)
+        }
+        assertArrayEquals(
+            payload,
+            AranReader.openLocal(kemFile, storeKem, AranCredentials.forMlKemUnwrap(kp.decapsulationSeed())).readRange(0, payload.size)
+        )
+
+        // 2. Password wrap with key = null must also generate a fresh random 32-byte key
+        val storePw = LocalBlockStore(temporary.newFolder())
+        val pwFile = temporary.newFile()
+        val pwManifest = AranWriter(
+            storePw,
+            AranCredentials(password = "strong-pw"),
+            AranEncodingOptions(AranMethod.AES_GCM, 64, KeyEmbedding.WRAPPED)
+        ).write(payload.inputStream(), pwFile)
+        val pwKey = pwManifest.resolveKey(AranCredentials(password = "strong-pw"))
+        assertEquals(32, pwKey.size)
+        assertFalse(pwKey.contentEquals(AranCrypto.defaultKey()))
+        assertArrayEquals(
+            payload,
+            AranReader.openLocal(pwFile, storePw, AranCredentials(password = "strong-pw")).readRange(0, payload.size)
+        )
+    }
 }

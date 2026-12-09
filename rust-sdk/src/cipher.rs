@@ -10,7 +10,12 @@ use ring::{
     hkdf, hmac,
     rand::{SecureRandom, SystemRandom},
 };
-use rsa::{pkcs1::DecodeRsaPrivateKey, traits::PublicKeyParts, Pkcs1v15Encrypt, RsaPrivateKey};
+use rsa::{
+    pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey},
+    rand_core::{CryptoRng, Error as RandError, RngCore},
+    traits::PublicKeyParts,
+    Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey,
+};
 
 const AES_GCM_INFO: &[u8] = b"aran-block-aes-gcm-v1";
 const AES_GCM_DET_ENC_INFO: &[u8] = b"aran-block-aes-gcm-det-enc-v1";
@@ -18,6 +23,34 @@ const AES_GCM_DET_NONCE_INFO: &[u8] = b"aran-block-aes-gcm-det-nonce-v1";
 const AES_GCM_NONCE_SIZE: usize = 12;
 const AES_GCM_TAG_SIZE: usize = 16;
 const AES_GCM_OVERHEAD: usize = AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE;
+
+struct RingRng(SystemRandom);
+
+impl RngCore for RingRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut buf = [0u8; 4];
+        self.fill_bytes(&mut buf);
+        u32::from_le_bytes(buf)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut buf = [0u8; 8];
+        self.fill_bytes(&mut buf);
+        u64::from_le_bytes(buf)
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.0.fill(dest).expect("SystemRandom fill failed");
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> std::result::Result<(), RandError> {
+        self.0
+            .fill(dest)
+            .map_err(|_| RandError::from(std::num::NonZeroU32::new(1).unwrap()))
+    }
+}
+
+impl CryptoRng for RingRng {}
 
 struct Len32;
 impl hkdf::KeyType for Len32 {
@@ -40,7 +73,7 @@ fn hkdf_block_key(key: &[u8], info: &[u8]) -> Result<[u8; 32]> {
 }
 
 /// The format's built-in sample keypair (Metafile android-sdk AranRsa.samplePrivate,
-/// caddy-aran/aran/encrypt.go), used when an RSA manifest carries the default key.
+/// aran/crypto.go), used when an RSA manifest carries the default key.
 const SAMPLE_RSA_PRIVATE: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIBPAIBAAJBAJI8qhcOmltCPtz1GyZRzXk0tKRWo3MJ2NT6zLwGM4nIeHPeYbmJ
 fVCl+x6AW+fvGEIZ4CBf7a94ocCefa1Cjf8CAwEAAQJAYSkLPYyHQ/DswXPcmQYq
@@ -53,7 +86,8 @@ wmcx8tnSh75d2jlMUF7dRfvWil3cnqZ4/7YEyKvMqqo=
 ";
 
 struct Rsa {
-    key: RsaPrivateKey,
+    public: RsaPublicKey,
+    private: Option<RsaPrivateKey>,
     modulus_bytes: usize,
     chunk: usize,
 }
@@ -90,19 +124,26 @@ impl Cipher {
                 .map_err(|error| anyhow!("Invalid .Aran RSA key: not UTF-8 ({error})"))?
         };
         let pem = pem.trim();
-        ensure!(
-            pem.starts_with("-----BEGIN RSA PRIVATE KEY-----"),
-            ".Aran RSA decryption requires a private PKCS#1 PEM key"
-        );
-        let key = RsaPrivateKey::from_pkcs1_pem(pem)
-            .map_err(|error| anyhow!("Invalid .Aran RSA key: {error}"))?;
-        let modulus_bytes = key.size();
+        let (public, private) = if pem.starts_with("-----BEGIN RSA PRIVATE KEY-----") {
+            let priv_key = RsaPrivateKey::from_pkcs1_pem(pem)
+                .map_err(|error| anyhow!("Invalid .Aran RSA private key: {error}"))?;
+            let pub_key = RsaPublicKey::from(&priv_key);
+            (pub_key, Some(priv_key))
+        } else if pem.starts_with("-----BEGIN RSA PUBLIC KEY-----") {
+            let pub_key = RsaPublicKey::from_pkcs1_pem(pem)
+                .map_err(|error| anyhow!("Invalid .Aran RSA public key: {error}"))?;
+            (pub_key, None)
+        } else {
+            bail!(".Aran RSA key must be a PKCS#1 PEM (RSA PUBLIC KEY or RSA PRIVATE KEY)");
+        };
+        let modulus_bytes = public.size();
         ensure!(
             modulus_bytes > 11,
             ".Aran RSA modulus too small ({modulus_bytes} bytes)"
         );
         Ok(Rsa {
-            key,
+            public,
+            private,
             modulus_bytes,
             chunk: modulus_bytes - 11,
         })
@@ -221,9 +262,13 @@ impl Cipher {
             }
             Method::Rsa => {
                 let rsa = self.rsa.as_ref().expect("RSA key parsed in new");
+                let priv_key = rsa
+                    .private
+                    .as_ref()
+                    .context(".Aran RSA decryption requires a private PKCS#1 PEM key")?;
                 let mut output = Vec::with_capacity(block_size);
                 for (index, chunk) in ciphertext.chunks(rsa.modulus_bytes).enumerate() {
-                    let recovered = rsa.key.decrypt(Pkcs1v15Encrypt, chunk).map_err(|_| {
+                    let recovered = priv_key.decrypt(Pkcs1v15Encrypt, chunk).map_err(|_| {
                         anyhow!("Invalid .Aran RSA PKCS#1 v1.5 ciphertext in chunk {index} (wrong key?)")
                     })?;
                     let expected = rsa.chunk.min(block_size - output.len());
@@ -339,7 +384,21 @@ impl Cipher {
                 Ok(out)
             }
             Method::None => Ok(padded),
-            Method::Rsa => bail!("RSA block encryption is not implemented in Rust SDK; use AES-GCM or AES-GCM-DET"),
+            Method::Rsa => {
+                let rsa = self.rsa.as_ref().expect("RSA key parsed in new");
+                let total = block_size.div_ceil(rsa.chunk) * rsa.modulus_bytes;
+                ensure!(total <= MAX_BLOCK_BYTES, "RSA ciphertext exceeds 64 MiB limit");
+                let mut rng = RingRng(SystemRandom::new());
+                let mut out = Vec::with_capacity(total);
+                for chunk in padded.chunks(rsa.chunk) {
+                    let enc = rsa
+                        .public
+                        .encrypt(&mut rng, Pkcs1v15Encrypt, chunk)
+                        .map_err(|e| anyhow!("RSA PKCS#1 v1.5 encrypt failed: {e}"))?;
+                    out.extend_from_slice(&enc);
+                }
+                Ok(out)
+            }
         }
     }
 }

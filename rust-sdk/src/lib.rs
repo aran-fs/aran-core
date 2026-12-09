@@ -1,15 +1,16 @@
-//! `.Aran` (Metafile) encrypted media: manifests, all five block ciphers and the
-//! block-source chain, read as plaintext byte ranges for players and file fetch.
-//! The format contract is Metafile `ARAN-FORMAT.md`; behaviour mirrors the Android
-//! Agent (`AranMedia.java`) so both platforms play the same files the same way.
+//! `.Aran` (Metafile) encrypted media: manifests, all seven block ciphers,
+//! high-level block writing, and the block-source chain, read as plaintext byte
+//! ranges for players and file fetch.
+//! The format contract is [`ARAN-FORMAT.md`](https://github.com/aran-fs/aran-core/blob/main/docs/ARAN-FORMAT.md).
 mod cache;
 mod cipher;
 pub mod keywrap;
 mod manifest;
 pub mod mlkem;
 mod p2p;
-mod source;
+pub mod source;
 mod types;
+pub mod writer;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use bytes::Bytes;
@@ -25,13 +26,14 @@ pub use cipher::{hash as block_hash, Cipher};
 pub use keywrap::{unwrap_key, wrap_key, wrap_key_mlkem, KeyWrap};
 pub use manifest::{Entry, Manifest, Method};
 pub use mlkem::{generate_keypair as generate_mlkem_keypair, MlKemAlgorithm};
+pub use source::{BlockSource, Fallback, FetchError, HttpMirrors, HttpOptions, LocalPool};
 pub use types::{
     set_http_client_builder, HttpClientBuilderFn, P2pActionResult, P2pCacheCleared, P2pGroup,
     P2pPeerStat, P2pSettings, P2pSettingsPatch, P2pStatus, DEFAULT_P2P_DISCOVERY,
     DEFAULT_P2P_GROUP, DEFAULT_P2P_SEED_WAN_LIMIT, MAX_P2P_SEED_WAN_LIMIT,
 };
+pub use writer::{encrypt_bytes, write_file, EncryptedBlocks, WriteOptions};
 use manifest::MAX_MANIFEST_BYTES;
-use source::{BlockSource, Fallback, HttpMirrors, HttpOptions, LocalPool};
 
 /// Blocks decrypted ahead of the one being sent; bounds a stream's memory to a few blocks.
 const STREAM_AHEAD: usize = 3;
@@ -281,6 +283,28 @@ impl Drop for Session {
 impl Session {
     pub async fn open(origin: Origin, options: Options) -> Result<Arc<Self>> {
         Self::open_with_credentials(origin, options, Credentials::default()).await
+    }
+
+    pub async fn open_with_source(
+        manifest_bytes: &[u8],
+        name: String,
+        source: Arc<dyn BlockSource>,
+        options: Options,
+        credentials: Credentials,
+    ) -> Result<Arc<Self>> {
+        let peers = start_p2p(options.p2p.as_ref()).await;
+        Self::assemble_with_credentials(
+            manifest_bytes,
+            name,
+            source,
+            None,
+            None,
+            options,
+            credentials,
+            Speculation::shared(),
+            peers,
+        )
+        .await
     }
 
     pub async fn open_with_credentials(
@@ -656,20 +680,20 @@ mod tests {
 
     #[test]
     fn detects_aran_sources_case_insensitively() {
-        assert!(is_aran("https://cdn.ivjn.cn/pronhub5.mp4.Aran"));
+        assert!(is_aran("https://cdn.ivjn.us/demo.mp4.Aran"));
         assert!(is_aran("C:\\media\\clip.ARAN"));
         assert!(is_aran("/x/y.aran?x=1#f"));
-        assert!(!is_aran("https://cdn.ivjn.cn/video/pronhub5.mp4"));
+        assert!(!is_aran("https://cdn.ivjn.us/video/demo.mp4"));
         assert!(!is_aran("aran"));
         assert!(!is_aran("é.ara"));
     }
 
     /// Live check against the production CDN: run with `--ignored`.
     #[tokio::test]
-    #[ignore = "needs network access to cdn.ivjn.cn"]
+    #[ignore = "needs network access to cdn.ivjn.us"]
     async fn live_cdn_manifest_decrypts_to_the_plain_mp4() {
         let session = Session::open(
-            Origin::Url("https://cdn.ivjn.cn/pronhub2.mp4.Aran".into()),
+            Origin::Url("https://cdn.ivjn.us/sample.mp4.Aran".into()),
             Options::default(),
         )
         .await
@@ -684,7 +708,7 @@ mod tests {
             .concat()
             .await;
         let plain = reqwest::Client::new()
-            .get("https://cdn.ivjn.cn/video/pronhub2.mp4")
+            .get("https://cdn.ivjn.us/video/sample.mp4")
             .header("Range", format!("bytes={start}-{end}"))
             .send()
             .await
@@ -704,7 +728,7 @@ mod tests {
 
     #[test]
     fn plain_names_keep_the_extension_and_stay_url_safe() {
-        assert_eq!(plain_name("https://h/p/pronhub5.mp4.Aran"), "pronhub5.mp4");
+        assert_eq!(plain_name("https://h/p/demo.mp4.Aran"), "demo.mp4");
         assert_eq!(plain_name("C:\\a\\b c.jpg.aran"), "b_c.jpg");
         assert_eq!(plain_name("https://h/.Aran"), "media.bin");
         assert_eq!(plain_name("https://h/%E5%AE%9D.mp3.Aran"), "_E5_AE_9D.mp3");

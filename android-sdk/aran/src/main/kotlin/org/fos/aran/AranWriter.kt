@@ -14,7 +14,11 @@ class AranWriter(
         options: AranWriteOptions = AranWriteOptions()
     ) : this(store, credentials, AranEncodingOptions(AranMethod.AES, options.blockSize, options.embedding))
 
-    private val key = credentials.key() ?: AranCrypto.defaultKey()
+    private val key = credentials.key() ?: if (options.embedding == KeyEmbedding.WRAPPED && options.method != AranMethod.RSA) {
+        AranCrypto.randomBytes(32)
+    } else {
+        AranCrypto.defaultKey()
+    }
     private val cipher = AranCipher(options.method, key, true)
     private val password = credentials.password
     private val kemPublicKey = credentials.kemPublicKey()
@@ -23,6 +27,9 @@ class AranWriter(
 
     init {
         cipher.ciphertextSizes(options.blockSize)
+        if (options.method == AranMethod.RSA && options.embedding == KeyEmbedding.WRAPPED && credentials.key() == null) {
+            throw AranFormatException("Explicit RSA private key is required for wrapped RSA embedding")
+        }
         if (options.method == AranMethod.RSA && options.embedding != KeyEmbedding.NONE) AranRsa.validateEmbedding(key)
         if (options.embedding == KeyEmbedding.WRAPPED && kemPublicKey == null && password == null) {
             throw AranPasswordException("Password or ML-KEM public key required for wrapped embedding")
@@ -43,7 +50,12 @@ class AranWriter(
             size += count.toLong()
             if (count < buffer.size) break
         }
-        if (entries.isEmpty()) throw AranFormatException("Empty writes are not portable and are unsupported")
+        if (entries.isEmpty()) {
+            AranCrypto.randomBytes(options.blockSize).copyInto(buffer)
+            val hash = store.putOwned(cipher.encrypt(buffer))
+            entries.add(AranBlockEntry(hash, 0))
+            size = 0L
+        }
         val wrapped = if (options.embedding == KeyEmbedding.WRAPPED) {
             if (kemPublicKey != null) AranKeyWrap.wrapMlKem(key, kemPublicKey, kemAlgorithm)
             else AranKeyWrap.wrap(key, checkNotNull(password))

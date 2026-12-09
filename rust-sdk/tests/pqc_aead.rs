@@ -142,3 +142,135 @@ fn shared_canonical_vectors_fixture_matches_rust() {
         assert_eq!(got, entry["key"].as_str().unwrap().as_bytes(), "{kem}");
     }
 }
+
+#[tokio::test]
+async fn writer_encrypt_bytes_zero_byte_sentinel_and_custom_source_roundtrip() {
+    use aran_core::{
+        encrypt_bytes, source::BoxFuture, write_file, BlockSource, FetchError, WriteOptions,
+    };
+    use std::{collections::HashMap, io::Cursor, sync::Arc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let pool_dir = tmp.path().join("meta");
+    let manifest_path = tmp.path().join("written.bin.Aran");
+    let (ek, dk_seed) = generate_mlkem_keypair(MlKemAlgorithm::MlKem768).unwrap();
+
+    // 1. write_file with auto-generated random key + ML-KEM wrap + intra-file dedup
+    let repeated_block = vec![0xABu8; 64];
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&repeated_block);
+    payload.extend_from_slice(&repeated_block);
+    payload.extend_from_slice(b"tail!");
+
+    let opts = WriteOptions {
+        method: Method::AesGcmDet,
+        block_size: 64,
+        wrap_kem_public_key: Some(ek.clone()),
+        wrap_kem: MlKemAlgorithm::MlKem768,
+        ..Default::default()
+    };
+    let manifest = write_file(Cursor::new(&payload), &pool_dir, &manifest_path, &opts).unwrap();
+    assert_eq!(manifest.entries.len(), 3);
+    assert_eq!(manifest.entries[0].hash, manifest.entries[1].hash);
+    assert_eq!(manifest.size, payload.len() as u64);
+
+    let session = Session::open_with_credentials(
+        Origin::Path(manifest_path),
+        Options::default(),
+        Credentials {
+            key: None,
+            secret: Some(dk_seed.to_vec()),
+        },
+    )
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    for i in 0..session.block_count() {
+        let blk = session.plaintext(i).await.unwrap();
+        let rem = (session.size() as usize).saturating_sub(got.len());
+        got.extend_from_slice(&blk[..rem.min(blk.len())]);
+    }
+    assert_eq!(got, payload);
+
+    // 2. Zero-byte sentinel via write_file and encrypt_bytes
+    let empty_manifest_path = tmp.path().join("empty.bin.Aran");
+    let empty_m = write_file(Cursor::new(b""), &pool_dir, &empty_manifest_path, &opts).unwrap();
+    assert_eq!(empty_m.size, 0);
+    assert_eq!(empty_m.entries.len(), 1);
+    assert_eq!(empty_m.entries[0].data_size, 0);
+    let empty_session = Session::open_with_credentials(
+        Origin::Path(empty_manifest_path),
+        Options::default(),
+        Credentials {
+            key: None,
+            secret: Some(dk_seed.to_vec()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty_session.size(), 0);
+
+    // 3. encrypt_bytes + custom BlockSource via Session::open_with_source
+    struct MemSource(HashMap<String, Vec<u8>>);
+    impl BlockSource for MemSource {
+        fn fetch<'a>(
+            &'a self,
+            block: &'a str,
+            _size: usize,
+        ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+            let res = self
+                .0
+                .get(block)
+                .cloned()
+                .ok_or_else(|| FetchError::Absent("missing".into()));
+            Box::pin(async move { res })
+        }
+    }
+    let (mem_m, mem_blocks) = encrypt_bytes(
+        b"custom block source payload!",
+        &WriteOptions {
+            method: Method::AesGcm,
+            block_size: 16,
+            key: Some(b"custom-mem-key".to_vec()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mem_src = Arc::new(MemSource(mem_blocks.into_iter().collect()));
+    let mem_session = Session::open_with_source(
+        &mem_m.to_json().unwrap(),
+        "mem.txt".into(),
+        mem_src,
+        Options::default(),
+        Credentials {
+            key: Some(b"custom-mem-key".to_vec()),
+            secret: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut mem_got = Vec::new();
+    for i in 0..mem_session.block_count() {
+        let blk = mem_session.plaintext(i).await.unwrap();
+        let rem = (mem_session.size() as usize).saturating_sub(mem_got.len());
+        mem_got.extend_from_slice(&blk[..rem.min(blk.len())]);
+    }
+    assert_eq!(mem_got, b"custom block source payload!");
+}
+
+#[test]
+fn rsa_block_encrypt_and_decrypt_roundtrip() {
+    let enc = Cipher::new(Method::Rsa, b"").unwrap();
+    let dec = Cipher::new(Method::Rsa, b"").unwrap();
+    let pt = b"hello RSA PKCS#1 v1.5 rust-sdk roundtrip!";
+    let ct = enc.encrypt(pt, 64).unwrap();
+    let recovered = dec.decrypt(&ct, 64).unwrap();
+    assert_eq!(&recovered[..pt.len()], pt);
+
+    // Public-key-only cipher can encrypt, but cannot decrypt.
+    let sample_pub = b"-----BEGIN RSA PUBLIC KEY-----\nMEgCQQCSPKoXDppbQj7c9RsmUc15NLSkVqNzCdjU+sy8BjOJyHhz3mG5iX1Qpfse\ngFvn7xhCGeAgX+2veKHAnn2tQo3/AgMBAAE=\n-----END RSA PUBLIC KEY-----\n";
+    let pub_only = Cipher::new(Method::Rsa, sample_pub).unwrap();
+    let ct2 = pub_only.encrypt(pt, 64).unwrap();
+    assert!(pub_only.decrypt(&ct2, 64).is_err());
+    assert_eq!(&dec.decrypt(&ct2, 64).unwrap()[..pt.len()], pt);
+}
