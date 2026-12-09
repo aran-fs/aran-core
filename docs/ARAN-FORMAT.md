@@ -60,17 +60,23 @@ Readers SHOULD be lenient about missing optional-on-read fields as noted, but MU
 
 ### 2.3 `block_list` entry grammar
 
-Each entry is a **string** (not an object), holding two comma-separated fields:
+Each entry is a **string** (not an object), holding a hash and plaintext span separated by a comma, with an optional `@offset` for packed sub-block slices:
 
 ```
-entry      = HASH "," data_size
+entry      = HASH "," data_size [ "@" offset ]
 HASH       = 40 * HEXDIG        ; uppercase SHA-1 hex of the ciphertext block
-data_size  = 1*DIGIT            ; decimal count of REAL plaintext bytes in this block (before padding)
+data_size  = 1*DIGIT            ; decimal count of REAL plaintext bytes in this slice
+offset     = 1*DIGIT            ; optional 0-based byte offset inside decrypted block (omit when 0)
 ```
 
-- Split on the **first** comma only (a hash never contains a comma; this also future-proofs against extra fields).
-- `data_size` is the un-padded plaintext length of that block. For every block except possibly the last, `data_size == block_size`. For the last block, `data_size ≤ block_size`.
-- The order of entries is the order of the plaintext. Concatenating each block's `data_size` plaintext bytes, in order, reproduces the original file.
+- Split on the **first** comma only (a hash never contains a comma). Split the size field on `@` into `data_size` (required) and optional `offset` (defaults to `0`; both MUST match `1*DIGIT` ASCII decimals with no sign or whitespace).
+- **Fail-closed legacy safety**: `@offset` intentionally lives inside the `data_size` token (rather than a 3rd comma column or extra JSON field) so older readers that split extra commas or ignore unknown JSON keys strictly fail parsing instead of silently decrypting from offset `0` (which could expose another packed file's bytes).
+- **Bounds & packing rules (A2)**:
+  - Canonical writers omit `@0` when `offset == 0` (`HASH,data_size`), remaining 100% byte-identical for standard files.
+  - Every entry MUST satisfy `0 <= offset <= block_size` and `offset + data_size <= block_size`.
+  - A 0-byte file has a single sentinel `HASH,0` with `offset == 0` (`size == 0`); multi-entry manifests MUST have `data_size >= 1` in every entry.
+  - For any non-final entry (`i < len(block_list) - 1`), `data_size < block_size` is valid **only when `offset > 0`** (a packed sub-block extent beginning inside a shared block). An un-offset short interior entry (`offset == 0 && data_size < block_size`) remains invalid.
+- The order of entries is the order of the plaintext. For entry `i`, readers slice `decrypt(block)[offset : offset + data_size]` and concatenate across entries in order.
 
 ### 2.4 Example (illustrative — hashes elided)
 
@@ -79,15 +85,15 @@ data_size  = 1*DIGIT            ; decimal count of REAL plaintext bytes in this 
   "block_list": [
     "5DA29ECB0F0F1E2A3B4C5D6E7F8091A2B3C4D5E6,4194304",
     "6FB44504A1B2C3D4E5F60718293A4B5C6D7E8F90,4194304",
-    "FD5A3A1C0011223344556677889900AABBCCDDEE,1523712"
+    "FD5A3A1C0011223344556677889900AABBCCDDEE,1523712@2097152"
   ],
   "block_size": 4194304,
-  "method": "AES",
+  "method": "AES-GCM-DET",
   "size": 9912320
 }
 ```
 
-This describes a 9 912 320-byte file: two full 4 MiB blocks + a final 1 523 712-byte block (`4194304*2 + 1523712 == 9912320`). *Hashes above are placeholders; the authoritative cross-language test vectors live in [`chrome-extension/lib/aes.test.mjs`](chrome-extension/lib/aes.test.mjs) and the Go `aran` tests.*
+This describes a 9 912 320-byte file: two full 4 MiB blocks + a packed 1 523 712-byte tail stored at byte offset `2097152` inside a shared 4 MiB block (`4194304*2 + 1523712 == 9912320`). When no packing is used, `@offset` is omitted (`HASH,1523712`). *Hashes above are placeholders; authoritative cross-language test vectors live in [`canonical-vectors.json`](canonical-vectors.json).*
 
 ### 2.5 Embedded key material (optional)
 
@@ -331,29 +337,36 @@ write_manifest(NAME + ".Aran", {
 ```
 m := parse_manifest(NAME + ".Aran")            # §2, apply reader defaults
 out := empty
-for each "H,data_size" in m.block_list:
+for each "H,data_size[@offset]" in m.block_list:
     C := resolve_block(H)                       # local pool → cache → remote; verify SHA1(C)==H
-    P := decrypt(C, m.method, key)[0 : data_size]   # §4; slice off random padding
+    F := decrypt(C, m.method, key)              # full block_size plaintext frame (§4)
+    P := F[offset : offset + data_size]         # slice sub-block extent (trimmed at m.size)
     append P to out
 assert len(out) == m.size                       # sanity
 ```
 
 ### 5.3 Random access (Range / seek)
 
-To read plaintext bytes `[start, end)` without materialising the whole file: every block contributes exactly `block_size` plaintext bytes except the last (which contributes its `data_size`). So block `i` covers plaintext `[i·block_size, i·block_size + data_size_i)`. Compute the covering block range by integer division:
+To read plaintext bytes `[start, end)` without materialising the whole file:
 
-```
-start_block = start // block_size
-end_block   = (end - 1) // block_size
-```
+- For uniform manifests (every entry except possibly the last has `data_size == block_size`): compute `start_block = start // block_size` and `end_block = (end - 1) // block_size` in `O(1)`.
+- For manifests with packed variable-length extents (A2): compute cumulative file spans `[span_start_i, span_start_i + data_size_i)` and locate the starting entry via `O(log N)` binary search, walking forward until `[start, end)` is satisfied.
 
-Fetch/decrypt only blocks `start_block … end_block`, and slice the first and last to the intra-block offsets. This is what enables `206 Partial Content` streaming with ~one block of memory.
+Within each covered entry `i`, slice the decrypted block frame at `entry.offset + local_offset` (not `0 + local_offset`). Caching full decrypted block frames by `H` ensures multiple slices inside the same shared physical block only decrypt once.
+
+### 5.4 Sub-block packing & security boundary
+
+When storing many small files (< `block_size`) or compacting non-aligned tail blocks from large files, writers MAY pack plaintext slices from multiple files sharing the **exact same `(method, block_key, block_size)` encryption domain** into shared `block_size` ciphertext blocks (`hybrid` / `ffd` / `stream` bin packing), leaving full interior `block_size` blocks untouched. Each file retains an independent `.Aran` manifest referencing `HASH,data_size@offset` entries (with `@0` omitted).
+
+- **Transport & cache invariance**: physical ciphertext blocks remain standard content-addressed `block_size` blobs. Local disk/memory caches, CDN mirrors, BlockServer, P2P, and `warm` require zero protocol changes.
+- **0-byte sentinel reuse**: when packing a batch containing empty files (`size == 0`) alongside non-empty packed blocks, writers MAY reference one of the batch's existing packed block hashes with `"<PACK_HASH>,0"` (`offset == 0`) instead of emitting an extra `block_size` sentinel block.
+- **Security boundary**: any holder of a block's ciphertext and the shared decryption key can decrypt every slice contained inside that shared physical block. Never mix fragments encrypted with different passwords, user keys, or tenant domains into the same block. Before sharing a single previously-packed file via an external link (`aran://`) to a recipient who must not see neighboring packed files, re-encrypt ("unpack") that file into dedicated blocks with its own fresh key.
 
 ---
 
 ## 6. Edge cases & invariants
 
-- **Empty file** (`size == 0`): All five SDKs (Go, Rust, Android, Python, and JS/TS) emit the canonical single zero-data sentinel block `["<HASH>,0"]` with `size: 0` (1 encrypted random-padding block of `data_size: 0`). Readers accept a single-entry `["<HASH>,0"]` with `size == 0` as a valid 0-byte file, and reject multi-block entries containing `data_size == 0` as well as empty `block_list: []`.
+- **Empty file** (`size == 0`): All five SDKs (Go, Rust, Android, Python, and JS/TS) emit the canonical single zero-data sentinel block `["<HASH>,0"]` with `size: 0` (and in packed batches may reference any existing valid batch block hash with `,0`). Readers accept a single-entry `["<HASH>,0"]` with `size == 0` (`offset == 0`) as a valid 0-byte file, and reject multi-block entries containing `data_size == 0` as well as empty `block_list: []`.
 - **ML-KEM constant-time note**: Go (`crypto/mlkem`) and Android (BouncyCastle FIPS 203) use vetted native/library backends. The zero-dependency pure-Rust, pure-Python, and pure-JS ML-KEM modules in `aran-core` are portable reference implementations without constant-time execution guarantees; for multi-tenant servers repeatedly decapsulating with a long-lived seed, use a vetted constant-time backend.
 - **Exact multiple of `block_size`**: no short final block; every `data_size == block_size`; no random fill is needed. PKCS#7 SM4 still adds a full padding block, and RSA still applies randomized PKCS#1 v1.5 encoding.
 - **`size` vs Σ`data_size`**: they are equal for files written by the reference engine. Readers that see an explicit `size` SHOULD honor it; otherwise fall back to the sum.

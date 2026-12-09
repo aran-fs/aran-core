@@ -22,6 +22,8 @@ class AranManifest internal constructor(
     ) : this(entries, blockSize, size, embeddedKey, keyWrap, "AES")
 
     val entries: List<AranBlockEntry> = Collections.unmodifiableList(ArrayList(entries))
+    private val entryStarts: LongArray
+    private val uniform: Boolean
 
     init {
         validatePlaintextSize(blockSize, parseMethod(method))
@@ -29,17 +31,45 @@ class AranManifest internal constructor(
         formatCheck(embeddedKey == null || keyWrap == null, "key and key_wrap are mutually exclusive")
         formatCheck(embeddedKey == null || encodeUtf8(embeddedKey).size <= AranLimits.MAX_KEY_BYTES, "Embedded key exceeds limit")
         val minDataSize = if (entries.size == 1) 0 else 1
+        var allUniform = true
+        val starts = LongArray(entries.size)
+        var acc = 0L
         for ((index, entry) in entries.withIndex()) {
             normalizedHash(entry.hash)
-            formatCheck(entry.dataSize in minDataSize..blockSize, "Invalid data_size")
-            formatCheck(index == entries.lastIndex || entry.dataSize == blockSize, "Short middle block")
+            formatCheck(entry.offset in 0..blockSize, "Invalid entry offset")
+            formatCheck(entry.dataSize in minDataSize..(blockSize - entry.offset), "Invalid data_size")
+            formatCheck(!(entry.dataSize == 0 && entry.offset != 0), "Zero-data entry cannot have non-zero offset")
+            if (index != entries.lastIndex && entry.dataSize != blockSize) {
+                formatCheck(entry.offset > 0, "Short middle block")
+                allUniform = false
+            }
+            starts[index] = acc
+            acc += entry.dataSize.toLong()
         }
-        val available = entries.sumOf { it.dataSize.toLong() }
-        formatCheck(size in 0..available, "size exceeds available plaintext or is negative")
+        entryStarts = starts
+        uniform = allUniform
+        formatCheck(size in 0..acc, "size exceeds available plaintext or is negative")
+    }
+
+    internal fun blockStart(index: Int): Long = entryStarts[index]
+
+    internal fun locate(position: Long): Int {
+        if (position <= 0L) return 0
+        if (uniform) return minOf((position / blockSize).toInt(), entries.lastIndex)
+        var lo = 0
+        var hi = entryStarts.lastIndex
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (entryStarts[mid] <= position) lo = mid + 1 else hi = mid - 1
+        }
+        return hi.coerceAtLeast(0)
     }
 
     fun toJson(): String = buildJsonObject {
-        put("block_list", JsonArray(entries.map { JsonPrimitive("${it.hash},${it.dataSize}") }))
+        put("block_list", JsonArray(entries.map {
+            if (it.offset > 0) JsonPrimitive("${it.hash},${it.dataSize}@${it.offset}")
+            else JsonPrimitive("${it.hash},${it.dataSize}")
+        }))
         put("block_size", blockSize)
         put("method", method)
         put("size", size)
@@ -69,9 +99,15 @@ class AranManifest internal constructor(
                 if (record !is JsonPrimitive || !record.isString) throw AranFormatException("Invalid block record")
                 val parts = record.content.split(',', limit = 2)
                 formatCheck(parts.size == 2, "Invalid block record")
-                formatCheck(parts[1].isNotEmpty() && parts[1].all { it in '0'..'9' }, "Invalid data_size")
-                val dataSize = parts[1].toIntOrNull() ?: throw AranFormatException("data_size exceeds limit")
-                AranBlockEntry(normalizedHash(parts[0]), dataSize)
+                val atParts = parts[1].trim().split('@')
+                formatCheck(atParts.size <= 2, "Invalid block size@offset")
+                formatCheck(atParts[0].isNotEmpty() && atParts[0].all { it in '0'..'9' }, "Invalid data_size")
+                val dataSize = atParts[0].toIntOrNull() ?: throw AranFormatException("data_size exceeds limit")
+                val offset = if (atParts.size == 2) {
+                    formatCheck(atParts[1].isNotEmpty() && atParts[1].all { it in '0'..'9' }, "Invalid offset")
+                    atParts[1].toIntOrNull() ?: throw AranFormatException("offset exceeds limit")
+                } else 0
+                AranBlockEntry(normalizedHash(parts[0]), dataSize, offset)
             }
             formatCheck(!(root.containsKey("key") && root.containsKey("key_wrap")), "key and key_wrap are mutually exclusive")
             return AranManifest(

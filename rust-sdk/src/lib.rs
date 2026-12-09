@@ -651,7 +651,7 @@ impl Session {
         }
         let first = manifest.block_of(start);
         let last = manifest.block_of(end);
-        let block = manifest.block_size as u64;
+        let manifest_for_stream = manifest.clone();
         futures_util::future::Either::Right(
             futures_util::stream::iter(first..=last)
                 .map(move |index| {
@@ -664,11 +664,27 @@ impl Session {
                         tracing::warn!(error = %format!("{error:#}"), ".Aran stream failed");
                         std::io::Error::other(format!("{error:#}"))
                     })?;
-                    let base = index as u64 * block;
+                    let entry = &manifest_for_stream.entries[index];
+                    let end_in_blk = entry
+                        .offset
+                        .checked_add(entry.data_size)
+                        .ok_or_else(|| std::io::Error::other("extent offset overflow"))?;
+                    if end_in_blk > plaintext.len() {
+                        return Err(std::io::Error::other(format!(
+                            "decrypted .Aran block {index} length {} smaller than extent {}@{}",
+                            plaintext.len(),
+                            entry.data_size,
+                            entry.offset
+                        )));
+                    }
+                    let base = manifest_for_stream.block_start(index);
                     let low = start.saturating_sub(base) as usize;
-                    let high =
-                        ((end + 1).min(base + manifest.block_len(index) as u64) - base) as usize;
-                    Ok(Bytes::copy_from_slice(&plaintext[low..high]))
+                    let high = ((end + 1)
+                        .min(base + manifest_for_stream.block_len(index) as u64)
+                        - base) as usize;
+                    Ok(Bytes::copy_from_slice(
+                        &plaintext[entry.offset + low..entry.offset + high],
+                    ))
                 }),
         )
     }

@@ -516,3 +516,58 @@ class TestSourcesAndSave(unittest.TestCase):
             with self.assertRaises(ValueError):
                 AranFileDefine(key=b"trunc-key", block_source=store).load_file(over_path)
 
+    def test_canonical_packed_subblock_vector_and_rejections(self):
+        from aran_core import LocalBlockStore
+
+        vec_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "docs", "canonical-vectors.json")
+        )
+        with open(vec_path, encoding="utf-8") as fh:
+            vp = json.load(fh)["packed_subblock"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalBlockStore(tmp)
+            for blk in vp["blocks"]:
+                ct = encrypt_block(bytes.fromhex(blk["plaintext_hex"]), vp["method"], vp["key"].encode(), vp["block_size"])
+                self.assertEqual(ct.hex(), blk["ciphertext_hex"])
+                store.put(blk["sha1"], ct)
+
+            for name, node, check_range in [
+                ("single_slice", vp["single_slice"], False),
+                ("split_tail", vp["split_tail"], True),
+            ]:
+                mpath = os.path.join(tmp, f"{name}.Aran")
+                with open(mpath, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "block_list": node["block_list"],
+                            "block_size": vp["block_size"],
+                            "method": vp["method"],
+                            "size": node["size"],
+                        },
+                        fh,
+                    )
+                rf = AranFileDefine(key=vp["key"].encode(), block_source=store)
+                rf.load_file(mpath)
+                self.assertEqual(rf.read().hex(), node["expected_hex"], name)
+                if check_range:
+                    got_r = rf.read_range(node["range_start"], node["range_end"] + 1)
+                    self.assertEqual(got_r.hex(), node["range_expected_hex"], f"{name} range")
+
+            h1 = vp["blocks"][0]["sha1"]
+            h2 = vp["blocks"][1]["sha1"]
+            for idx, bad in enumerate([
+                {"block_list": [f"{h1},10@23"], "block_size": 32, "method": "AES", "size": 10},
+                {"block_list": [f"{h1},0@1"], "block_size": 32, "method": "AES-GCM", "size": 0},
+                {"block_list": [f"{h1},10", f"{h2},5"], "block_size": 32, "method": "AES", "size": 15},
+                {"block_list": [f"{h1},10@+1"], "block_size": 32, "method": "AES", "size": 10},
+                {"block_list": [f"{h1},10@-1"], "block_size": 32, "method": "AES", "size": 10},
+                {"block_list": [f"{h1},10@1@2"], "block_size": 32, "method": "AES", "size": 10},
+            ]):
+                bad_path = os.path.join(tmp, f"bad_{idx}.Aran")
+                with open(bad_path, "w", encoding="utf-8") as fh:
+                    json.dump(bad, fh)
+                with self.assertRaises(ValueError):
+                    AranFileDefine(key=b"k", block_source=store).load_file(bad_path)
+
+

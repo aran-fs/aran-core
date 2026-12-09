@@ -26,6 +26,7 @@ export interface AranBlockEntry {
   hash: string;
   ds: number;
   dataSize: number;
+  offset: number;
 }
 
 export type ParsedRange =

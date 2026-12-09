@@ -133,17 +133,12 @@ func (r *Reader) ReadAt(p []byte, offset int64) (int, error) {
 		remaining = r.manifest.Size - offset
 	}
 
-	bs := int64(r.manifest.BlockSize)
-	startBlock := offset / bs
-	endBlock := (offset + remaining - 1) / bs
+	startBlock, _ := r.manifest.LocateOffset(offset)
 
 	written := 0
-	for i := startBlock; i <= endBlock; i++ {
-		if int(i) >= len(r.manifest.BlockList) {
-			break
-		}
+	for i := startBlock; i < len(r.manifest.BlockList) && int64(written) < remaining; i++ {
 		entry := r.manifest.BlockList[i]
-		plain, err := r.getDecryptedBlock(r.ctx, int(i), entry)
+		plain, err := r.getDecryptedBlock(r.ctx, i, entry)
 		if err != nil {
 			if written > 0 {
 				return written, err
@@ -153,31 +148,33 @@ func (r *Reader) ReadAt(p []byte, offset int64) (int, error) {
 
 		// Trigger async prefetch of next blocks for smooth streaming
 		if r.prefetchAhead > 0 {
-			r.schedulePrefetch(int(i))
+			r.schedulePrefetch(i)
 		}
 
-		blockStart := i * bs
-		segStart := offset + int64(written) - blockStart
-		if segStart < 0 {
-			segStart = 0
-		}
-		if int64(entry.DataSize) > int64(len(plain)) {
-			err := fmt.Errorf("block %d (%s): decrypted frame length %d smaller than data_size %d", i, entry.Hash, len(plain), entry.DataSize)
+		entryOff := int64(entry.Offset)
+		entryLen := int64(entry.DataSize)
+		if entryOff < 0 || entryLen < 0 || entryOff+entryLen > int64(len(plain)) {
+			err := fmt.Errorf("block %d (%s): decrypted frame length %d smaller than extent %d@%d", i, entry.Hash, len(plain), entry.DataSize, entry.Offset)
 			if written > 0 {
 				return written, err
 			}
 			return 0, err
 		}
-		limit := int64(entry.DataSize)
-		if segStart >= limit {
+
+		blockStart := r.manifest.BlockStart(i)
+		segStart := offset + int64(written) - blockStart
+		if segStart < 0 {
+			segStart = 0
+		}
+		if segStart >= entryLen {
 			continue
 		}
 		need := remaining - int64(written)
 		segEnd := segStart + need
-		if segEnd > limit {
-			segEnd = limit
+		if segEnd > entryLen {
+			segEnd = entryLen
 		}
-		n := copy(p[written:], plain[segStart:segEnd])
+		n := copy(p[written:], plain[entryOff+segStart:entryOff+segEnd])
 		written += n
 	}
 

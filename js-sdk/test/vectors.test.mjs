@@ -252,5 +252,54 @@ function toHex(u8) {
   await assert.rejects(() => oversizedReader.readAll(), /exceeds maximum size/i);
 }
 
+// 5. packed_subblock canonical vector, range/stream slicing & malformed rejection
+{
+  const vp = vectors.packed_subblock;
+  const blockMap = new Map();
+  const enc = makeEncryptor(vp.method, vp.key);
+  for (const b of vp.blocks) {
+    const pt = fromHex(b.plaintext_hex);
+    const ct = await enc(pt, vp.block_size);
+    assert.equal(toHex(ct), b.ciphertext_hex);
+    assert.equal(await sha1Hex(ct), b.sha1);
+    blockMap.set(b.sha1, ct);
+  }
+
+  for (const [label, node, hasRange] of [
+    ['single_slice', vp.single_slice, false],
+    ['split_tail', vp.split_tail, true],
+  ]) {
+    const r = createReader(
+      { block_list: node.block_list, block_size: vp.block_size, method: vp.method, size: node.size },
+      async (hash) => blockMap.get(hash),
+      { key: vp.key }
+    );
+    assert.equal(toHex(await r.readAll()), node.expected_hex, label);
+    const streamParts = [];
+    for await (const ch of r.stream()) streamParts.push(Buffer.from(ch));
+    assert.equal(Buffer.concat(streamParts).toString('hex'), node.expected_hex, label + ' stream');
+    if (hasRange) {
+      assert.equal(
+        toHex(await r.readRange(node.range_start, node.range_end)),
+        node.range_expected_hex,
+        label + ' range'
+      );
+    }
+  }
+
+  const h1 = vp.blocks[0].sha1;
+  const h2 = vp.blocks[1].sha1;
+  for (const bad of [
+    { block_list: [`${h1},10@23`], block_size: 32, method: 'AES', size: 10 },
+    { block_list: [`${h1},0@1`], block_size: 32, method: 'AES-GCM', size: 0 },
+    { block_list: [`${h1},10`, `${h2},5`], block_size: 32, method: 'AES', size: 15 },
+    { block_list: [`${h1},10@+1`], block_size: 32, method: 'AES', size: 10 },
+    { block_list: [`${h1},10@-1`], block_size: 32, method: 'AES', size: 10 },
+    { block_list: [`${h1},10@1@2`], block_size: 32, method: 'AES', size: 10 },
+  ]) {
+    assert.throws(() => normalizeManifest(bad), /./);
+  }
+}
+
 console.log('vectors.test.mjs: all assertions passed');
 

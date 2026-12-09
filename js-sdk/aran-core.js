@@ -157,7 +157,7 @@
     return /^(web\+)?aran:/i.test(String(s).trim());
   }
 
-  // Parse and validate a single block_list entry ("<40-hex-sha1>,<data_size>[,...]").
+  // Parse and validate a single block_list entry ("<40-hex-sha1>,<data_size>[@<offset>][,...]").
   function parseBlockEntry(entry, blockSize, allowZero) {
     if (typeof entry !== 'string') {
       throw new Error('Manifest block_list entry must be a string');
@@ -172,16 +172,27 @@
     }
     const rest = entry.slice(comma + 1);
     const nextComma = rest.indexOf(',');
-    const rawSize = nextComma === -1 ? rest : rest.slice(0, nextComma);
-    if (!/^[0-9]+$/.test(rawSize)) {
-      throw new Error('Invalid block data_size in manifest: ' + rawSize);
+    const rawSpec = (nextComma === -1 ? rest : rest.slice(0, nextComma)).trim();
+    const atParts = rawSpec.split('@');
+    if (atParts.length > 2 || !/^[0-9]+$/.test(atParts[0])) {
+      throw new Error('Invalid block data_size in manifest: ' + rawSpec);
     }
-    const dataSize = Number(rawSize);
+    const dataSize = Number(atParts[0]);
+    let offset = 0;
+    if (atParts.length === 2) {
+      if (!/^[0-9]+$/.test(atParts[1])) {
+        throw new Error('Invalid block offset in manifest: ' + rawSpec);
+      }
+      offset = Number(atParts[1]);
+    }
     const minSize = allowZero ? 0 : 1;
-    if (!Number.isSafeInteger(dataSize) || dataSize < minSize || (blockSize && dataSize > blockSize)) {
-      throw new Error('Out-of-range block data_size in manifest: ' + dataSize);
+    if (!Number.isSafeInteger(dataSize) || !Number.isSafeInteger(offset) || offset < 0 || dataSize < minSize || (blockSize && (offset > blockSize || dataSize > blockSize - offset))) {
+      throw new Error('Out-of-range block data_size in manifest: ' + rawSpec);
     }
-    return { hash, ds: dataSize, dataSize };
+    if (dataSize === 0 && offset !== 0) {
+      throw new Error('Invalid zero-data entry with non-zero offset in manifest: ' + rawSpec);
+    }
+    return { hash, ds: dataSize, dataSize, offset };
   }
 
   // Normalize and validate a parsed JSON manifest object (shared by remote and
@@ -217,7 +228,7 @@
     const count = m.block_list.length;
     for (let i = 0; i < count; i++) {
       const ent = parseBlockEntry(m.block_list[i], bs, count === 1);
-      if (i < count - 1 && ent.dataSize !== bs) {
+      if (i < count - 1 && ent.dataSize !== bs && ent.offset === 0) {
         throw new Error('Invalid non-final block data_size: ' + ent.dataSize + ' (expected ' + bs + ')');
       }
       sum += ent.dataSize;
@@ -1597,7 +1608,7 @@
     const getPlainBlock = async (idx, signal) => {
       if (signal) signal.throwIfAborted();
       const entry = entries[idx];
-      const cacheKey = entry.hash + ':' + entry.dataSize;
+      const cacheKey = entry.hash;
       if (cacheCap > 0 && cache.has(cacheKey)) {
         const hit = cache.get(cacheKey);
         cache.delete(cacheKey);
@@ -1622,7 +1633,7 @@
           throw new Error('Block SHA-1 mismatch for ' + entry.hash + ' (got ' + gotHash + ')');
         }
       }
-      const plain = await dec(raw, entry.dataSize, m.block_size);
+      const plain = await dec(raw, null, m.block_size);
       if (cacheCap > 0) {
         cache.set(cacheKey, plain);
         if (cache.size > cacheCap) {
@@ -1630,6 +1641,15 @@
         }
       }
       return plain;
+    };
+
+    const sliceEntryFrame = (sp, plain) => {
+      const entryOff = sp.entry.offset || 0;
+      const entryLen = sp.entry.dataSize;
+      if (entryOff < 0 || entryOff + entryLen > plain.length) {
+        throw new Error('Decrypted block length (' + plain.length + ') is smaller than extent ' + entryLen + '@' + entryOff);
+      }
+      return entryOff;
     };
 
     const normalizeBounds = (start, end) => {
@@ -1659,10 +1679,11 @@
         if (sp.end <= bounds.start) continue;
         if (sp.start > bounds.end) break;
         const plain = await getPlainBlock(sp.index, o.signal);
+        const entryOff = sliceEntryFrame(sp, plain);
         const copyStart = Math.max(bounds.start, sp.start) - sp.start;
         const copyEnd = Math.min(bounds.end + 1, sp.end) - sp.start;
         if (copyEnd > copyStart) {
-          out.set(plain.subarray(copyStart, copyEnd), outOff);
+          out.set(plain.subarray(entryOff + copyStart, entryOff + copyEnd), outOff);
           outOff += (copyEnd - copyStart);
         }
       }
@@ -1711,7 +1732,8 @@
               const copyEnd = Math.min(bounds.end + 1, sp.end) - sp.start;
               if (copyEnd > copyStart) {
                 const plain = await getPlainBlock(sp.index, sig);
-                controller.enqueue(plain.slice(copyStart, copyEnd));
+                const entryOff = sliceEntryFrame(sp, plain);
+                controller.enqueue(plain.slice(entryOff + copyStart, entryOff + copyEnd));
                 return;
               }
             }

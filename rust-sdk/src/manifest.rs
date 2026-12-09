@@ -64,6 +64,8 @@ pub struct Entry {
     pub hash: String,
     /// Real plaintext bytes in this block, before padding.
     pub data_size: usize,
+    /// 0-based byte offset inside the decrypted block frame.
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -158,36 +160,58 @@ impl Manifest {
                     shown(&record.to_string())
                 )
             })?;
-            let (hash, size) = record.split_once(',').with_context(|| {
+            let (hash, size_spec) = record.split_once(',').with_context(|| {
                 format!(
-                    "Invalid .Aran block record {index}: {} (expected HASH,SIZE)",
+                    "Invalid .Aran block record {index}: {} (expected HASH,SIZE[@OFFSET])",
                     shown(record)
                 )
             })?;
+            let (size_str, offset) = match size_spec.split_once('@') {
+                Some((s, off_str)) => {
+                    ensure!(
+                        !off_str.is_empty() && off_str.bytes().all(|b| b.is_ascii_digit()),
+                        "Invalid .Aran offset {} in block record {index}",
+                        shown(off_str)
+                    );
+                    let off: usize = off_str.parse().map_err(|error| {
+                        anyhow!(
+                            "Invalid .Aran offset {} in block record {index}: {error}",
+                            shown(off_str)
+                        )
+                    })?;
+                    (s, off)
+                }
+                None => (size_spec, 0),
+            };
             ensure!(
-                !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit()),
+                !size_str.is_empty() && size_str.bytes().all(|b| b.is_ascii_digit()),
                 "Invalid .Aran data_size {} in block record {index}",
-                shown(size)
+                shown(size_str)
             );
-            let data_size: usize = size.parse().map_err(|error| {
+            let data_size: usize = size_str.parse().map_err(|error| {
                 anyhow!(
                     "Invalid .Aran data_size {} in block record {index}: {error}",
-                    shown(size)
+                    shown(size_str)
                 )
             })?;
             let min_data_size = if records.len() == 1 { 0 } else { 1 };
             ensure!(
-                (min_data_size..=block_size).contains(&data_size),
-                "Invalid .Aran data_size {data_size} in block record {index}: must be {min_data_size}..={block_size}"
+                offset <= block_size && data_size >= min_data_size && data_size <= block_size - offset,
+                "Invalid .Aran extent {data_size}@{offset} in block record {index} for block_size {block_size}"
             );
             ensure!(
-                index + 1 == records.len() || data_size == block_size,
+                !(data_size == 0 && offset != 0),
+                "Invalid zero-data .Aran entry with non-zero offset {offset} in block record {index}"
+            );
+            ensure!(
+                index + 1 == records.len() || data_size == block_size || offset > 0,
                 "Short middle .Aran block {index}: data_size {data_size} < block_size {block_size}"
             );
             entries.push(Entry {
                 hash: normalized_hash(hash)
                     .map_err(|error| anyhow!("Block record {index}: {error}"))?,
                 data_size,
+                offset,
             });
         }
         let available: u64 = entries.iter().map(|e| e.data_size as u64).sum();
@@ -269,10 +293,38 @@ impl Manifest {
             !(self.key.is_some() && self.key_wrap.is_some()),
             ".Aran key and key_wrap are mutually exclusive"
         );
+        let min_data_size = if self.entries.len() == 1 { 0 } else { 1 };
         let block_list: Vec<String> = self
             .entries
             .iter()
-            .map(|e| Ok(format!("{},{}", normalized_hash(&e.hash)?, e.data_size)))
+            .enumerate()
+            .map(|(index, e)| {
+                let h = normalized_hash(&e.hash)?;
+                ensure!(
+                    e.offset <= self.block_size
+                        && e.data_size >= min_data_size
+                        && e.data_size <= self.block_size - e.offset,
+                    "Cannot serialize invalid extent {}@{} in entry {index}",
+                    e.data_size,
+                    e.offset
+                );
+                ensure!(
+                    !(e.data_size == 0 && e.offset != 0),
+                    "Cannot serialize zero-data entry with non-zero offset {}",
+                    e.offset
+                );
+                ensure!(
+                    index + 1 == self.entries.len()
+                        || e.data_size == self.block_size
+                        || e.offset > 0,
+                    "Cannot serialize short interior entry {index} without @offset"
+                );
+                if e.offset > 0 {
+                    Ok(format!("{h},{}@{}", e.data_size, e.offset))
+                } else {
+                    Ok(format!("{h},{}", e.data_size))
+                }
+            })
             .collect::<Result<_>>()?;
         let mut obj = serde_json::Map::new();
         obj.insert("block_list".into(), Value::Array(block_list.into_iter().map(Value::String).collect()));
@@ -289,16 +341,49 @@ impl Manifest {
         Ok(serde_json::to_vec(&Value::Object(obj))?)
     }
 
+    fn is_uniform(&self) -> bool {
+        self.entries
+            .iter()
+            .take(self.entries.len().saturating_sub(1))
+            .all(|e| e.data_size == self.block_size)
+    }
+
+    /// Plaintext byte start position covered by entry `index`.
+    pub fn block_start(&self, index: usize) -> u64 {
+        if index == 0 {
+            return 0;
+        }
+        if self.is_uniform() {
+            return index as u64 * self.block_size as u64;
+        }
+        self.entries
+            .iter()
+            .take(index)
+            .map(|e| e.data_size as u64)
+            .sum()
+    }
+
     /// Plaintext bytes that block `index` contributes, after the `size` cut.
     pub fn block_len(&self, index: usize) -> usize {
-        let start = index as u64 * self.block_size as u64;
+        let start = self.block_start(index);
         let end = (start + self.entries[index].data_size as u64).min(self.size);
         end.saturating_sub(start) as usize
     }
 
     /// Index of the block that holds plaintext offset `offset` (< size).
     pub fn block_of(&self, offset: u64) -> usize {
-        (offset / self.block_size as u64) as usize
+        if self.is_uniform() {
+            return (offset / self.block_size as u64) as usize;
+        }
+        let mut acc: u64 = 0;
+        for (i, e) in self.entries.iter().enumerate() {
+            let end = acc + e.data_size as u64;
+            if offset < end || i + 1 == self.entries.len() {
+                return i;
+            }
+            acc = end;
+        }
+        self.entries.len().saturating_sub(1)
     }
 }
 
@@ -315,10 +400,29 @@ mod tests {
         let manifest = Manifest::parse(json.as_bytes()).unwrap();
         assert_eq!(manifest.method, Method::Aes);
         assert_eq!(manifest.entries[0].hash, H1.to_ascii_uppercase());
+        assert_eq!(manifest.entries[0].offset, 0);
         assert_eq!(manifest.block_len(0), 16);
         assert_eq!(manifest.block_len(1), 5);
         assert_eq!(manifest.block_key().unwrap(), DEFAULT_KEY.to_vec());
         assert_eq!(manifest.block_of(16), 1);
+    }
+
+    #[test]
+    fn parses_and_roundtrips_packed_offset_extents() {
+        let json = format!(r#"{{"block_list":["{H1},10@6","{H2},4"],"block_size":16,"size":14}}"#);
+        let manifest = Manifest::parse(json.as_bytes()).unwrap();
+        assert_eq!(manifest.entries[0].offset, 6);
+        assert_eq!(manifest.entries[0].data_size, 10);
+        assert_eq!(manifest.entries[1].offset, 0);
+        assert_eq!(manifest.block_start(0), 0);
+        assert_eq!(manifest.block_start(1), 10);
+        assert_eq!(manifest.block_of(9), 0);
+        assert_eq!(manifest.block_of(10), 1);
+        assert_eq!(manifest.block_len(1), 4);
+        let out = String::from_utf8(manifest.to_json().unwrap()).unwrap();
+        assert!(out.contains(&format!("{},10@6", H1.to_ascii_uppercase())));
+        assert!(out.contains(&format!("{H2},4")));
+        assert!(!out.contains("@0"));
     }
 
     #[test]
@@ -340,6 +444,10 @@ mod tests {
             format!(r#"{{"block_list":["{H1},16"],"block_size":16,"size":17}}"#),
             format!(r#"{{"block_list":["{H1},16"],"block_size":16,"method":"aes"}}"#),
             format!(r#"{{"block_list":["{H1},+16"],"block_size":16}}"#),
+            format!(r#"{{"block_list":["{H1},8@9"],"block_size":16}}"#),
+            format!(r#"{{"block_list":["{H1},0@1"],"block_size":16,"size":0}}"#),
+            format!(r#"{{"block_list":["{H1},8@+1"],"block_size":16}}"#),
+            format!(r#"{{"block_list":["{H1},8@1@2"],"block_size":16}}"#),
             r#"{"block_list":["ZZ,16"],"block_size":16}"#.to_string(),
             format!(r#"{{"block_list":["{H1},16"],"block_size":"16"}}"#),
             format!(r#"{{"block_list":["{H1},16"],"key":"a","key_wrap":{{}}}}"#),

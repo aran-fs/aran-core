@@ -693,13 +693,14 @@ class AranBlockDefine:
 
     def __init__(self, block_hash: str = "", block_size: int = 1024 * 1024, method: str = "AES",
                  key: bytes = b'Yes,We_Loving_U.', data_size: int = 0,
-                 storage_path=None, block_source=None):
+                 storage_path=None, block_source=None, data_offset: int = 0):
         self._block = bytes()
         self._block_hash = block_hash
         self.block_size = block_size
         self.block_change = False
         self.data = bytes()
         self.data_size = data_size
+        self.data_offset = data_offset
         self.data_hash = ""
         self.data_change = False
         self.method = normalize_method(method)
@@ -806,7 +807,7 @@ class AranBlockDefine:
             self.block_change = False
         return self
 
-    def block_2_data(self, block=None, data_size=None):
+    def block_2_data(self, block=None, data_size=None, data_offset=None):
         # Decrypting is a *read*: data and block are in sync afterwards, so it
         # must not raise data_change. (It used to, which made save() re-encrypt
         # every warmed block — a no-op for full blocks, but tail blocks got a
@@ -814,7 +815,20 @@ class AranBlockDefine:
         if block is not None:
             self._block = block
         target_size = self.block_size if data_size is None else data_size
-        self.data = decrypt_block(self._block, self.method, self.key, target_size, block_size=self.block_size)
+        target_offset = self.data_offset if data_offset is None else data_offset
+        if target_size == 0:
+            if target_offset != 0:
+                raise ValueError(f"invalid zero-data entry with non-zero offset ({target_offset})")
+            self.data = b""
+        elif target_offset == 0:
+            self.data = decrypt_block(self._block, self.method, self.key, target_size, block_size=self.block_size)
+        else:
+            frame = decrypt_block(self._block, self.method, self.key, self.block_size, block_size=self.block_size)
+            if target_offset < 0 or target_offset + target_size > len(frame):
+                raise ValueError(
+                    f"decrypted {self.method} block length ({len(frame)}) is smaller than extent {target_size}@{target_offset}"
+                )
+            self.data = frame[target_offset:target_offset + target_size]
         self.data_size = len(self.data)
         self.data_hash = hashlib.sha1(self.data).hexdigest().upper()
         return self.data
@@ -822,6 +836,7 @@ class AranBlockDefine:
     def data_2_block(self, data=None):
         if data:
             self.data = data
+        self.data_offset = 0
         self._block = encrypt_block(self.data, self.method, self.key, self.block_size)
         block_hash = hashlib.sha1(self._block).hexdigest().upper()
         if self._block_hash != block_hash:
@@ -851,7 +866,7 @@ class AranBlockDefine:
             if block is None:
                 raise BlockMissingError(self._block_hash)
             self._block = block
-            self.block_2_data(data_size=self.data_size)
+            self.block_2_data(data_size=self.data_size, data_offset=self.data_offset)
         self.is_ready = True
         return self
 
@@ -973,26 +988,34 @@ class AranFileDefine:
         for idx, block_info in enumerate(raw_list):
             if not isinstance(block_info, str):
                 raise ValueError(f"malformed block_list entry at index {idx}")
-            parts = block_info.split(",")
+            parts = block_info.split(",", 1)
             if len(parts) != 2:
                 raise ValueError(f"malformed block_list entry at index {idx}: {block_info!r}")
             block_hash = validate_block_hash(parts[0])
-            try:
-                data_size = int(parts[1])
-            except ValueError as e:
-                raise ValueError(f"invalid block data_size at index {idx}: {parts[1]!r}") from e
-            if data_size < 0 or data_size > raw_block_size:
+            size_spec = parts[1].strip()
+            at_parts = size_spec.split("@")
+            if len(at_parts) > 2 or not re.fullmatch(r"[0-9]+", at_parts[0]):
+                raise ValueError(f"invalid block data_size at index {idx}: {parts[1]!r}")
+            data_size = int(at_parts[0])
+            data_offset = 0
+            if len(at_parts) == 2:
+                if not re.fullmatch(r"[0-9]+", at_parts[1]):
+                    raise ValueError(f"invalid block offset at index {idx}: {parts[1]!r}")
+                data_offset = int(at_parts[1])
+            if data_size < 0 or data_offset < 0 or data_offset > raw_block_size or data_size > raw_block_size - data_offset:
                 raise ValueError(
-                    f"block data_size ({data_size}) out of range 0..{raw_block_size} at index {idx}"
+                    f"block extent ({data_size}@{data_offset}) out of range 0..{raw_block_size} at index {idx}"
                 )
+            if data_size == 0 and data_offset != 0:
+                raise ValueError(f"zero-data block at index {idx} cannot have non-zero offset {data_offset}")
             if len(raw_list) > 1:
-                if idx < len(raw_list) - 1 and data_size != raw_block_size:
+                if data_size == 0:
+                    raise ValueError(f"multi-block manifest cannot contain data_size 0 at index {idx}")
+                if idx < len(raw_list) - 1 and data_size != raw_block_size and data_offset == 0:
                     raise ValueError(
                         f"interior block {idx} has data_size {data_size} != block_size {raw_block_size}"
                     )
-                if idx == len(raw_list) - 1 and data_size == 0:
-                    raise ValueError("final block in multi-block manifest cannot have data_size 0")
-            parsed_entries.append((block_hash, data_size))
+            parsed_entries.append((block_hash, data_size, data_offset))
             total_size += data_size
 
         raw_size = info.get("size")
@@ -1031,10 +1054,11 @@ class AranFileDefine:
         self.method = method
         self.size = manifest_size
         self.key = resolved_key
-        for block_hash, data_size in parsed_entries:
+        for block_hash, data_size, data_offset in parsed_entries:
             block = AranBlockDefine(block_hash=block_hash, block_size=self.block_size,
                                     data_size=data_size, method=self.method, key=self.key,
-                                    storage_path=self.storage_path, block_source=self.block_source)
+                                    storage_path=self.storage_path, block_source=self.block_source,
+                                    data_offset=data_offset)
             self.block_list.append(block)
         return self
 
@@ -1060,7 +1084,11 @@ class AranFileDefine:
         for block in self.block_list:
             block.save()
             self.size += block.data_size
-            block_list.append(f"{block.block_hash},{block.data_size}")
+            off = getattr(block, "data_offset", 0) or 0
+            if off > 0:
+                block_list.append(f"{block.block_hash},{block.data_size}@{off}")
+            else:
+                block_list.append(f"{block.block_hash},{block.data_size}")
         if not block_list:
             sentinel = AranBlockDefine(
                 block_size=self.block_size,
@@ -1105,21 +1133,41 @@ class AranFileDefine:
             end = self.size
         if start >= end:
             return b''
-        start_block = start // self.block_size
-        start_block_range = start % self.block_size
-        end_block = end // self.block_size
-        end_block_range = end % self.block_size
-        if end_block_range == 0:
-            end_block -= 1
-            end_block_range = self.block_size
+        is_uniform = all(b.data_size == self.block_size for b in self.block_list[:-1])
+        if is_uniform:
+            start_block = start // self.block_size
+            start_block_range = start % self.block_size
+            end_block = end // self.block_size
+            end_block_range = end % self.block_size
+            if end_block_range == 0:
+                end_block -= 1
+                end_block_range = self.block_size
+            chunks = []
+            for block_index in range(start_block, end_block + 1):
+                block = self.block_list[block_index]
+                if not block.ready():
+                    block.warmup()
+                range_start = start_block_range if block_index == start_block else 0
+                range_end = end_block_range if block_index == end_block else self.block_size
+                chunks.append(block.get_data_range(range_start, range_end))
+            return b"".join(chunks)
+
         chunks = []
-        for block_index in range(start_block, end_block + 1):
-            block = self.block_list[block_index]
+        acc = 0
+        for block in self.block_list:
+            b_start = acc
+            b_end = acc + block.data_size
+            acc = b_end
+            if b_end <= start:
+                continue
+            if b_start >= end:
+                break
             if not block.ready():
                 block.warmup()
-            range_start = start_block_range if block_index == start_block else 0
-            range_end = end_block_range if block_index == end_block else self.block_size
-            chunks.append(block.get_data_range(range_start, range_end))
+            rs = max(0, start - b_start)
+            re_off = min(block.data_size, end - b_start)
+            if re_off > rs:
+                chunks.append(block.get_data_range(rs, re_off))
         return b"".join(chunks)
 
     def read(self, size: int = 0):

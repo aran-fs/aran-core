@@ -127,7 +127,7 @@ pub fn encrypt_bytes(data: &[u8], opts: &WriteOptions) -> Result<(Manifest, Encr
         let ct = cipher.encrypt(&zero_pad, block_size)?;
         let hash = block_hash(&ct);
         blocks.push((hash.clone(), ct));
-        entries.push(Entry { hash, data_size: 0 });
+        entries.push(Entry { hash, data_size: 0, offset: 0 });
     } else {
         for chunk in data.chunks(block_size) {
             ensure!(
@@ -143,6 +143,7 @@ pub fn encrypt_bytes(data: &[u8], opts: &WriteOptions) -> Result<(Manifest, Encr
             entries.push(Entry {
                 hash,
                 data_size: chunk.len(),
+                offset: 0,
             });
         }
     }
@@ -198,6 +199,7 @@ pub fn write_file(
         entries.push(Entry {
             hash,
             data_size: filled,
+            offset: 0,
         });
         total_size += filled as u64;
         if hit_eof {
@@ -213,7 +215,7 @@ pub fn write_file(
         let ct = cipher.encrypt(&zero_pad, block_size)?;
         let hash = block_hash(&ct);
         write_block_idempotent(pool_dir, &hash, &ct)?;
-        entries.push(Entry { hash, data_size: 0 });
+        entries.push(Entry { hash, data_size: 0, offset: 0 });
         total_size = 0;
     }
 

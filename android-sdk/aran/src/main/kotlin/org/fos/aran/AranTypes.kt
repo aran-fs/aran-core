@@ -108,7 +108,7 @@ data class AranHttpOptions @JvmOverloads constructor(
     }
 }
 
-data class AranBlockEntry(val hash: String, val dataSize: Int)
+data class AranBlockEntry @JvmOverloads constructor(val hash: String, val dataSize: Int, val offset: Int = 0)
 
 internal fun formatCheck(valid: Boolean, message: String) {
     if (!valid) throw AranFormatException(message)

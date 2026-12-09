@@ -129,6 +129,45 @@ class FormatTest {
             AranCrypto.encrypt(data, ByteArray(80) { it.toByte() }))
     }
 
+    @Test fun packedSubblockVectorAndRejections() {
+        val key = "my-block-key".toByteArray()
+        val pt1 = ByteArray(32) { it.toByte() }
+        val pt2 = ByteArray(32) { (it + 32).toByte() }
+        val c1 = AranCipher(AranMethod.AES_GCM_DET, key, true).encrypt(pt1)
+        val c2 = AranCipher(AranMethod.AES_GCM_DET, key, true).encrypt(pt2)
+        val h1 = "142905AC238FFD7141ABEFB36138997BE6A44874"
+        val h2 = "37054E03D66941FCA53AAF7C73FE192723ABF216"
+        assertEquals(h1, AranCrypto.hash(c1))
+        assertEquals(h2, AranCrypto.hash(c2))
+        val map = mapOf(h1 to c1, h2 to c2)
+        val src = BlockSource { h, _ -> map[h] ?: error("missing $h") }
+
+        val mSingle = AranManifest.parse("""{"block_list":["$h1,10@12"],"block_size":32,"method":"AES-GCM-DET","size":10}""")
+        assertArrayEquals(hex("0c0d0e0f101112131415"), AranReader(mSingle, src, AranCredentials(key)).readRange(0, 10))
+
+        val splitJson = """{"block_list":["$h1,12@20","$h2,8"],"block_size":32,"method":"AES-GCM-DET","size":20}"""
+        val mSplit = AranManifest.parse(splitJson)
+        assertTrue(mSplit.toJson().contains("$h1,12@20"))
+        assertFalse(mSplit.toJson().contains("@0"))
+        val rSplit = AranReader(mSplit, src, AranCredentials(key))
+        assertArrayEquals(hex("1415161718191a1b1c1d1e1f2021222324252627"), rSplit.readRange(0, 20))
+        assertArrayEquals(hex("1e1f20212223"), rSplit.readRange(10, 6))
+        val copied = java.io.ByteArrayOutputStream()
+        assertEquals(20L, rSplit.copyTo(copied))
+        assertArrayEquals(hex("1415161718191a1b1c1d1e1f2021222324252627"), copied.toByteArray())
+
+        for (bad in listOf(
+            """{"block_list":["$h1,10@23"],"block_size":32,"size":10}""",
+            """{"block_list":["$h1,0@1"],"block_size":32,"size":0}""",
+            """{"block_list":["$h1,10","$h2,5"],"block_size":32,"size":15}""",
+            """{"block_list":["$h1,10@+1"],"block_size":32,"size":10}""",
+            """{"block_list":["$h1,10@-1"],"block_size":32,"size":10}""",
+            """{"block_list":["$h1,10@1@2"],"block_size":32,"size":10}"""
+        )) {
+            assertThrows(bad, AranFormatException::class.java) { AranManifest.parse(bad) }
+        }
+    }
+
     companion object {
         fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         fun wrappedManifest(): String = """{"block_list":["${"A".repeat(40)},16"],"block_size":16,"key_wrap":{"kdf":"pbkdf2-sha256","cipher":"aes-256-gcm","iter":200000,"salt":"AAECAwQFBgcICQoLDA0ODw==","nonce":"EBESExQVFhcYGRob","wrapped":"UJbg5Yu45beUpMYenIbw5o7J7mGIQskfQ02p+w=="}}"""

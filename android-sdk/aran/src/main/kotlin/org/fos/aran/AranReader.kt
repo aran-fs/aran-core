@@ -40,14 +40,23 @@ class AranReader(
         val output = ByteArray(count)
         var position = offset
         var copied = 0
-        while (copied < count) {
-            val index = (position / manifest.blockSize).toInt()
-            val within = (position % manifest.blockSize).toInt()
-            val plaintext = cachedPlaintext(index)
-            val take = minOf(count - copied, manifest.entries[index].dataSize - within)
-            plaintext.copyInto(output, copied, within, within + take)
-            copied += take
-            position += take.toLong()
+        var index = manifest.locate(position)
+        while (copied < count && index < manifest.entries.size) {
+            val entry = manifest.entries[index]
+            val start = manifest.blockStart(index)
+            val within = (position - start).toInt()
+            val avail = minOf(entry.dataSize.toLong(), manifest.size - start).toInt()
+            if (within < avail) {
+                val plaintext = cachedPlaintext(index)
+                if (entry.offset + avail > plaintext.size) {
+                    throw AranFormatException("Decrypted block length smaller than packed extent")
+                }
+                val take = minOf(count - copied, avail - within)
+                plaintext.copyInto(output, copied, entry.offset + within, entry.offset + within + take)
+                copied += take
+                position += take.toLong()
+            }
+            index++
         }
         return output
     }
@@ -57,8 +66,14 @@ class AranReader(
         for ((index, entry) in manifest.entries.withIndex()) {
             if (copied == manifest.size) break
             val count = minOf(entry.dataSize.toLong(), manifest.size - copied).toInt()
-            output.write(plaintext(index), 0, count)
-            copied += count.toLong()
+            if (count > 0) {
+                val plaintext = plaintext(index)
+                if (entry.offset + count > plaintext.size) {
+                    throw AranFormatException("Decrypted block length smaller than packed extent")
+                }
+                output.write(plaintext, entry.offset, count)
+                copied += count.toLong()
+            }
         }
         return copied
     }

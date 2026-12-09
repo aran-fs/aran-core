@@ -62,6 +62,7 @@ async fn local_session_opens_aes_gcm_det_with_mlkem_key_wrap() {
         entries.push(Entry {
             hash: h,
             data_size: chunk.len(),
+            offset: 0,
         });
     }
 
@@ -140,6 +141,97 @@ fn shared_canonical_vectors_fixture_matches_rust() {
         let kw: aran_core::KeyWrap = serde_json::from_value(entry["key_wrap"].clone()).unwrap();
         let got = aran_core::unwrap_key(&kw, &seed).unwrap();
         assert_eq!(got, entry["key"].as_str().unwrap().as_bytes(), "{kem}");
+    }
+
+    // 4. packed_subblock vector check (single_slice & split_tail + range stream)
+    let packed = &v["packed_subblock"];
+    let packed_key = packed["key"].as_str().unwrap().as_bytes().to_vec();
+    let packed_bs = packed["block_size"].as_u64().unwrap() as usize;
+    let packed_cipher = Cipher::new(Method::AesGcmDet, &packed_key).unwrap();
+    let mut block_map: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    for blk in packed["blocks"].as_array().unwrap() {
+        let pt: Vec<u8> = (0..blk["plaintext_hex"].as_str().unwrap().len() / 2)
+            .map(|i| u8::from_str_radix(&blk["plaintext_hex"].as_str().unwrap()[i * 2..i * 2 + 2], 16).unwrap())
+            .collect();
+        let ct = packed_cipher.encrypt(&pt, packed_bs).unwrap();
+        let h = block_hash(&ct);
+        assert_eq!(h, blk["sha1"].as_str().unwrap());
+        block_map.insert(h, ct);
+    }
+
+    struct VecSource(std::collections::HashMap<String, Vec<u8>>);
+    impl aran_core::BlockSource for VecSource {
+        fn fetch<'a>(
+            &'a self,
+            block: &'a str,
+            _size: usize,
+        ) -> aran_core::source::BoxFuture<'a, Result<Vec<u8>, aran_core::FetchError>> {
+            let res = self
+                .0
+                .get(block)
+                .cloned()
+                .ok_or_else(|| aran_core::FetchError::Absent("missing".into()));
+            Box::pin(async move { res })
+        }
+    }
+    let src = std::sync::Arc::new(VecSource(block_map));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let hex_decode = |s: &str| -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    };
+
+    for (name, node, check_range) in [
+        ("single_slice", &packed["single_slice"], false),
+        ("split_tail", &packed["split_tail"], true),
+    ] {
+        let manifest_json = serde_json::json!({
+            "block_list": node["block_list"],
+            "block_size": packed_bs,
+            "method": packed["method"],
+            "size": node["size"],
+        })
+        .to_string();
+        let session = rt
+            .block_on(Session::open_with_source(
+                manifest_json.as_bytes(),
+                format!("{name}.bin"),
+                src.clone(),
+                Options::default(),
+                Credentials {
+                    key: Some(packed_key.clone()),
+                    secret: None,
+                },
+            ))
+            .unwrap();
+        let want = hex_decode(node["expected_hex"].as_str().unwrap());
+        let got = rt.block_on(async {
+            use futures_util::StreamExt;
+            let mut s = Box::pin(session.clone().stream(0, want.len() as u64 - 1));
+            let mut buf = Vec::new();
+            while let Some(chunk) = s.next().await {
+                buf.extend_from_slice(&chunk.unwrap());
+            }
+            buf
+        });
+        assert_eq!(got, want, "{name}");
+
+        if check_range {
+            let rs = node["range_start"].as_u64().unwrap();
+            let re = node["range_end"].as_u64().unwrap();
+            let want_r = hex_decode(node["range_expected_hex"].as_str().unwrap());
+            let got_r = rt.block_on(async {
+                use futures_util::StreamExt;
+                let mut s = Box::pin(session.clone().stream(rs, re));
+                let mut buf = Vec::new();
+                while let Some(chunk) = s.next().await {
+                    buf.extend_from_slice(&chunk.unwrap());
+                }
+                buf
+            });
+            assert_eq!(got_r, want_r, "{name} range");
+        }
     }
 }
 
