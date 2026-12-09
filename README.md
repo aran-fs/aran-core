@@ -1,5 +1,11 @@
 # aran-core
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/aran-fs/aran-core.svg)](https://pkg.go.dev/github.com/aran-fs/aran-core)
+[![CI](https://github.com/aran-fs/aran-core/actions/workflows/ci.yml/badge.svg)](https://github.com/aran-fs/aran-core/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **Official Website:** [https://aran.ivjn.us](https://aran.ivjn.us) · **Cross-Platform CLI:** [aran-fs/aran-cli](https://github.com/aran-fs/aran-cli) (`npx aran-cli`)
+
 Core libraries for the **Aran** encrypted block-storage ecosystem (`.Aran` manifests, streaming encryption/decryption, two-tier block LRU cache, P2P UDP block swarm, and shared protocol types) — including Go packages, Rust crate (`aran-core`), and the native Android/Kotlin SDK.
 
 ## Go Packages
