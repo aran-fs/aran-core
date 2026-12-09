@@ -1,0 +1,110 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "org.fos.aran",
+    "module": "aran",
+    "version": "0.1.3",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "8.13"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "aran-0.1.3.aar",
+          "url": "aran-0.1.3.aar",
+          "size": 251761,
+          "sha512": "20e76ff1add78d6556498110cfa24905fa3d483e9c66608e972c17d2cc45f01ba2bb8be770c956b5c1c63de61b4412e6dacf506870e086c9cbb80e39c46b5eda",
+          "sha256": "9cfb6142f40a9b69c369d25f20f32f5c9c05b70efe1c34733c64353df8cced5b",
+          "sha1": "25a4a9ae86853039718049ce9a4cb9b9489e5a3d",
+          "md5": "afcd6ef314ee775e1d7a27b88fbf2c3a"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.bouncycastle",
+          "module": "bcprov-jdk15to18",
+          "version": {
+            "requires": "1.86"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.9.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.3.21"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "aran-0.1.3.aar",
+          "url": "aran-0.1.3.aar",
+          "size": 251761,
+          "sha512": "20e76ff1add78d6556498110cfa24905fa3d483e9c66608e972c17d2cc45f01ba2bb8be770c956b5c1c63de61b4412e6dacf506870e086c9cbb80e39c46b5eda",
+          "sha256": "9cfb6142f40a9b69c369d25f20f32f5c9c05b70efe1c34733c64353df8cced5b",
+          "sha1": "25a4a9ae86853039718049ce9a4cb9b9489e5a3d",
+          "md5": "afcd6ef314ee775e1d7a27b88fbf2c3a"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "aran-0.1.3-sources.jar",
+          "url": "aran-0.1.3-sources.jar",
+          "size": 55184,
+          "sha512": "f6a9fd940aefc9525472a164c33316d2f83e873cc623707281862941aec71a4acb7d6fcd099b467f5298a50af7cfebff402bc0d91cd142f42c6af4a5e5189f3b",
+          "sha256": "2154f6bda1f0ffe0d0fecfec17d3ba6c1f8d4fe763d566829a2a4cbe13435e4d",
+          "sha1": "8d22f1ab71b21eae54e0033b35d64f91732b4030",
+          "md5": "3f32459323cd2cb6211fe53afa77fb92"
+        }
+      ]
+    }
+  ]
+}
