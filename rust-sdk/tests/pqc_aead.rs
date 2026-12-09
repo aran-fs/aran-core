@@ -274,3 +274,62 @@ fn rsa_block_encrypt_and_decrypt_roundtrip() {
     assert!(pub_only.decrypt(&ct2, 64).is_err());
     assert_eq!(&dec.decrypt(&ct2, 64).unwrap()[..pt.len()], pt);
 }
+
+#[tokio::test]
+async fn write_file_overwrites_existing_manifest_and_repairs_corrupt_block() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pool_dir = tmp.path().join("meta");
+    let manifest_path = tmp.path().join("overwrite.bin.Aran");
+    let (ek, dk_seed) = generate_mlkem_keypair(MlKemAlgorithm::MlKem768).unwrap();
+
+    let opts = aran_core::WriteOptions {
+        method: Method::AesGcmDet,
+        block_size: 64,
+        key: Some(b"deterministic-block-key-32bytes!".to_vec()),
+        wrap_kem_public_key: Some(ek),
+        wrap_kem: MlKemAlgorithm::MlKem768,
+        ..Default::default()
+    };
+
+    let payload1 = [b'A'; 64];
+    let m1 = aran_core::write_file(std::io::Cursor::new(&payload1), &pool_dir, &manifest_path, &opts)
+        .unwrap();
+    assert_eq!(m1.size, payload1.len() as u64);
+
+    let block_file = pool_dir.join(&m1.entries[0].hash);
+    std::fs::write(&block_file, b"corrupt-block-bytes").unwrap();
+
+    let m1_repaired =
+        aran_core::write_file(std::io::Cursor::new(&payload1), &pool_dir, &manifest_path, &opts)
+            .unwrap();
+    assert_eq!(m1_repaired.entries[0].hash, m1.entries[0].hash);
+    assert_eq!(
+        block_hash(&std::fs::read(&block_file).unwrap()),
+        m1.entries[0].hash
+    );
+
+    let payload2 = b"second version payload replacing previous manifest!";
+    let m2 = aran_core::write_file(std::io::Cursor::new(payload2), &pool_dir, &manifest_path, &opts)
+        .unwrap();
+    assert_eq!(m2.size, payload2.len() as u64);
+
+    let session = Session::open_with_credentials(
+        Origin::Path(manifest_path),
+        Options::default(),
+        Credentials {
+            key: None,
+            secret: Some(dk_seed.to_vec()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(session.size(), payload2.len() as u64);
+    let mut got = Vec::new();
+    for i in 0..session.block_count() {
+        let blk = session.plaintext(i).await.unwrap();
+        let rem = (session.size() as usize).saturating_sub(got.len());
+        got.extend_from_slice(&blk[..rem.min(blk.len())]);
+    }
+    assert_eq!(got, payload2);
+}
+

@@ -798,6 +798,8 @@ class AranBlockDefine:
                 try:
                     self._block_source.put(self._block_hash, self._block)
                 except NotImplementedError:
+                    if self._storage_path is None:
+                        raise
                     save_block(self._block, self._block_hash, storage_path=self._storage_path)
             else:
                 save_block(self._block, self._block_hash, storage_path=self._storage_path)

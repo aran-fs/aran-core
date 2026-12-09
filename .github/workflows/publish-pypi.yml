@@ -16,9 +16,19 @@ jobs:
       name: pypi
       url: https://pypi.org/p/aran-core
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release tag matches python-sdk/pyproject.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(python3 -c "import re; txt=open('python-sdk/pyproject.toml').read(); m=re.search(r'(?ms)^\[project\].*?^version\s*=\s*[\"\x27]([^\"\x27]+)', txt); print(m.group(1))")"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "Tag version ($tag_version) does not match python-sdk/pyproject.toml ($pkg_version)" >&2
+            exit 1
+          fi
 
       - uses: actions/setup-python@v5
         with:

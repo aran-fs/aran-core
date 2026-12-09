@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aran-core"
-version = "0.2.0"
+version = "0.2.1"
 description = "Reference Python SDK for the Aran (.Aran) encrypted block-storage ecosystem: AES-GCM/AES-GCM-DET, FIPS 203 ML-KEM key_wrap, legacy ciphers, and UDP P2P block swarm."
 readme = "README.md"
 license = "MIT"

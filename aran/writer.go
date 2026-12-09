@@ -113,6 +113,9 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 				eof = true
 				break
 			}
+			if len(entries)+len(batch) >= MaxEntries {
+				return nil, nil, fmt.Errorf("block count exceeds maximum (%d)", MaxEntries)
+			}
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
 

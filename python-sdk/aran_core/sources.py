@@ -84,7 +84,7 @@ class HttpBlockSource(BlockSource):
                 if status != 200:
                     raise OSError(f"HTTP {status} fetching block {norm}")
                 cl = resp.headers.get("Content-Length")
-                if cl is not None and cl.isdigit() and int(cl) > engine.MAX_BLOCK_BYTES:
+                if cl is not None and cl.strip().isdigit() and int(cl.strip()) > engine.MAX_BLOCK_BYTES:
                     raise ValueError(f"block {norm} exceeds maximum size ({cl} > {engine.MAX_BLOCK_BYTES})")
                 data = resp.read(engine.MAX_BLOCK_BYTES + 1)
                 if len(data) > engine.MAX_BLOCK_BYTES:
@@ -120,6 +120,23 @@ class FallbackBlockSource(BlockSource):
 
     def __init__(self, sources):
         self.sources = list(sources)
+
+    def put(self, block_hash: str, data: bytes) -> None:
+        last_err = None
+        for src in self.sources:
+            put_fn = getattr(src, "put", None)
+            if put_fn is None:
+                continue
+            try:
+                put_fn(block_hash, data)
+                return
+            except NotImplementedError:
+                continue
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+        raise NotImplementedError("no writable source in FallbackBlockSource")
 
     def fetch(self, block_hash: str):
         norm = engine.validate_block_hash(block_hash)

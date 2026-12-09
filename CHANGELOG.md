@@ -2,7 +2,7 @@
 
 All notable changes to `aran-core` are documented in this file.
 
-## [Unreleased]
+## [0.2.1]
 
 ### Added
 - **Go SDK (`aran/`)**: `EncryptOptions.Concurrency` for bounded concurrent block uploads with batched `CheckBlocks` deduplication; strict rejection of mutually exclusive embedding modes and multi-block `data_size == 0` entries.

@@ -261,7 +261,16 @@ fn atomic_write(dest: &Path, data: &[u8]) -> Result<()> {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp_path, dest) {
+    let rename_res = match fs::rename(&tmp_path, dest) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) if dest.exists() => {
+            let _ = fs::remove_file(dest);
+            fs::rename(&tmp_path, dest)
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = rename_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err).with_context(|| format!("publish {}", dest.display()));
     }

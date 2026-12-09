@@ -388,3 +388,82 @@ class TestPythonSDK(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSourcesAndSave(unittest.TestCase):
+    def test_fallback_block_source_put_and_save_not_implemented(self):
+        from aran_core import (
+            AranFileDefine,
+            BlockMissingError,
+            BlockSource,
+            FallbackBlockSource,
+            LocalBlockStore,
+        )
+
+        class ReadOnlySource(BlockSource):
+            def fetch(self, block_hash):
+                return None
+
+        ro_fb = FallbackBlockSource([ReadOnlySource()])
+        fake_hash = "A" * 40
+        with self.assertRaises(NotImplementedError):
+            ro_fb.put(fake_hash, b"cipher")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ro_file = AranFileDefine(
+                method="AES-GCM-DET",
+                block_size=64,
+                key=b"readonly-test-key",
+                block_source=ro_fb,
+            )
+            ro_file.write(b"should not hit disk fallback")
+            with self.assertRaises(NotImplementedError):
+                ro_file.save_file(os.path.join(tmp, "ro.Aran"))
+            self.assertEqual(os.listdir(tmp), [])
+
+            store = LocalBlockStore(tmp)
+            rw_fb = FallbackBlockSource([ReadOnlySource(), store])
+            manifest_path = os.path.join(tmp, "rw.Aran")
+            wf = AranFileDefine(
+                method="AES-GCM-DET",
+                block_size=64,
+                key=b"writable-test-key",
+                block_source=rw_fb,
+            )
+            wf.write(b"fallback-put-ok")
+            wf.save_file(manifest_path)
+
+            rf = AranFileDefine(key=b"writable-test-key", block_source=rw_fb)
+            rf.load_file(manifest_path)
+            self.assertEqual(rf.read(), b"fallback-put-ok")
+
+    def test_http_block_source_content_length_with_whitespace_rejected(self):
+        import socket
+        import threading
+        from aran_core import HttpBlockSource
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve_once():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    resp = (
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Length:  {engine.MAX_BLOCK_BYTES + 1} \r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    conn.sendall(resp)
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=serve_once, daemon=True)
+        t.start()
+        src = HttpBlockSource(f"http://127.0.0.1:{port}")
+        with self.assertRaises(ValueError):
+            src.fetch("B" * 40)
+        t.join(timeout=2)
