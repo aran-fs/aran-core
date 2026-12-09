@@ -212,3 +212,23 @@ func ParseByteSize(raw string) (int64, error) {
 	}
 	return 0, fmt.Errorf("invalid byte size %q", raw)
 }
+
+// ParseDiskCacheLimit parses either a fixed byte size (e.g. "4GB", "0") or a
+// dynamic disk usage watermark percentage (e.g. "80%", "75.5%").
+// When a percentage is given, maxBytes is 0 and maxPercent is in (0, 99].
+func ParseDiskCacheLimit(raw string) (maxBytes int64, maxPercent float64, err error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasSuffix(s, "%") {
+		numStr := strings.TrimSpace(strings.TrimSuffix(s, "%"))
+		f, parseErr := strconv.ParseFloat(numStr, 64)
+		if parseErr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 || f > 99 {
+			return 0, 0, fmt.Errorf("invalid disk cache percentage %q (must be > 0%% and <= 99%%)", raw)
+		}
+		return 0, f, nil
+	}
+	n, parseErr := ParseByteSize(s)
+	if parseErr != nil {
+		return 0, 0, parseErr
+	}
+	return n, 0, nil
+}

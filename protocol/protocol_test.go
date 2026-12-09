@@ -56,3 +56,23 @@ func TestParseByteSizeAndDefaults(t *testing.T) {
 		t.Fatalf("DefaultClientConfig missing defaults: %+v", cfg)
 	}
 }
+
+func TestParseDiskCacheLimit(t *testing.T) {
+	b, p, err := ParseDiskCacheLimit("80%")
+	if err != nil || b != 0 || p != 80 {
+		t.Fatalf("ParseDiskCacheLimit(80%%) = %d, %v, %v", b, p, err)
+	}
+	b, p, err = ParseDiskCacheLimit("75.5%")
+	if err != nil || b != 0 || p != 75.5 {
+		t.Fatalf("ParseDiskCacheLimit(75.5%%) = %d, %v, %v", b, p, err)
+	}
+	b, p, err = ParseDiskCacheLimit("4GB")
+	if err != nil || b != 4_000_000_000 || p != 0 {
+		t.Fatalf("ParseDiskCacheLimit(4GB) = %d, %v, %v", b, p, err)
+	}
+	for _, bad := range []string{"0%", "-10%", "100%", "120%", "abc%"} {
+		if _, _, err := ParseDiskCacheLimit(bad); err == nil {
+			t.Fatalf("expected %q to fail", bad)
+		}
+	}
+}

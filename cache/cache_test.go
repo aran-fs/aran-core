@@ -3,7 +3,9 @@ package cache
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/aran-fs/aran-core/aran"
 )
@@ -62,5 +64,89 @@ func TestTieredCacheRejectsTraversalAndCopiesOnRead(t *testing.T) {
 	got2, ok := c.Get(h)
 	if !ok || !bytes.Equal(got2, payload) {
 		t.Fatal("mutating returned slice corrupted internal cache")
+	}
+}
+
+func TestTieredCacheDynamicPercentWatermark(t *testing.T) {
+	dir := t.TempDir()
+	c := NewTieredCache(0, dir, 0)
+
+	// Simulate a 1000-byte disk where baseline non-cache usage starts at 500B (50%).
+	var fakeOtherUsed int64 = 500
+	const totalVol int64 = 1000
+	dirBytes := func() int64 {
+		entries, _ := os.ReadDir(dir)
+		var sum int64
+		for _, e := range entries {
+			if fi, err := e.Info(); err == nil {
+				sum += fi.Size()
+			}
+		}
+		return sum
+	}
+	c.volumeUsageFn = func(string) (VolumeUsage, error) {
+		used := fakeOtherUsed + dirBytes()
+		return VolumeUsage{
+			TotalBytes:  totalVol,
+			UsedBytes:   used,
+			AvailBytes:  totalVol - used,
+			UsedPercent: float64(used) * 100.0 / float64(totalVol),
+		}, nil
+	}
+	c.SetDiskLimit(0, 80)
+
+	b1 := bytes.Repeat([]byte("A"), 100)
+	b2 := bytes.Repeat([]byte("B"), 100)
+	b3 := bytes.Repeat([]byte("C"), 100)
+	h1, h2, h3 := aran.BlockHash(b1), aran.BlockHash(b2), aran.BlockHash(b3)
+
+	// Total becomes 500 + 300 = 800 (80%): all 3 blocks stay cached.
+	c.Put(h1, b1)
+	c.Put(h2, b2)
+	c.Put(h3, b3)
+	// Ensure distinct deterministic ModTimes: h1 oldest, h2 middle, h3 newest.
+	t0 := time.Now().Add(-30 * time.Second)
+	_ = os.Chtimes(filepath.Join(dir, h1), t0, t0)
+	_ = os.Chtimes(filepath.Join(dir, h2), t0.Add(10*time.Second), t0.Add(10*time.Second))
+	_ = os.Chtimes(filepath.Join(dir, h3), t0.Add(20*time.Second), t0.Add(20*time.Second))
+
+	c.EnforceDiskLimits()
+	if _, ok := c.Get(h1); !ok {
+		t.Fatal("h1 should remain cached at exactly 80%")
+	}
+	// Reset h1 back to oldest after Get updated its mtime
+	_ = os.Chtimes(filepath.Join(dir, h1), t0, t0)
+
+	// Another process writes 150B, pushing disk to 950/1000 (95% > 80%).
+	// Need to free 150B -> evicts h1 (100B) and h2 (100B), leaving h3 (100B) -> 75%.
+	fakeOtherUsed = 650
+	c.EnforceDiskLimits()
+
+	if _, ok := c.Get(h1); ok {
+		t.Fatal("oldest block h1 should be evicted when disk exceeds 80%")
+	}
+	if _, ok := c.Get(h2); ok {
+		t.Fatal("second oldest block h2 should be evicted to bring usage <= 80%")
+	}
+	if _, ok := c.Get(h3); !ok {
+		t.Fatal("newest block h3 should remain cached")
+	}
+
+	st := c.Stats()
+	if st.DiskMaxPercent != 80 {
+		t.Fatalf("expected DiskMaxPercent=80, got %v", st.DiskMaxPercent)
+	}
+	if st.DiskVolumeTotalBytes != totalVol {
+		t.Fatalf("expected DiskVolumeTotalBytes=%d, got %d", totalVol, st.DiskVolumeTotalBytes)
+	}
+
+	// If other files alone exceed 80% and cache is empty, Put should skip writing to disk.
+	c.Purge("disk")
+	fakeOtherUsed = 850
+	b4 := bytes.Repeat([]byte("D"), 50)
+	h4 := aran.BlockHash(b4)
+	c.Put(h4, b4)
+	if _, ok := c.Get(h4); ok {
+		t.Fatal("expected Put to skip disk write when volume is already over watermark with no evictable cache")
 	}
 }

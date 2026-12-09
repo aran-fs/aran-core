@@ -15,17 +15,21 @@ import (
 
 // CacheStats reports live memory & disk LRU block cache telemetry.
 type CacheStats struct {
-	MemBytes     int64   `json:"mem_bytes"`
-	MemMaxBytes  int64   `json:"mem_max_bytes"`
-	MemItems     int     `json:"mem_items"`
-	MemHits      int64   `json:"mem_hits"`
-	MemMisses    int64   `json:"mem_misses"`
-	DiskDir      string  `json:"disk_dir"`
-	DiskBytes    int64   `json:"disk_bytes"`
-	DiskMaxBytes int64   `json:"disk_max_bytes"`
-	DiskHits     int64   `json:"disk_hits"`
-	DiskMisses   int64   `json:"disk_misses"`
-	HitRate      float64 `json:"hit_rate"`
+	MemBytes              int64   `json:"mem_bytes"`
+	MemMaxBytes           int64   `json:"mem_max_bytes"`
+	MemItems              int     `json:"mem_items"`
+	MemHits               int64   `json:"mem_hits"`
+	MemMisses             int64   `json:"mem_misses"`
+	DiskDir               string  `json:"disk_dir"`
+	DiskBytes             int64   `json:"disk_bytes"`
+	DiskMaxBytes          int64   `json:"disk_max_bytes"`
+	DiskMaxPercent        float64 `json:"disk_max_percent,omitempty"`
+	DiskVolumeTotalBytes  int64   `json:"disk_volume_total_bytes,omitempty"`
+	DiskVolumeUsedBytes   int64   `json:"disk_volume_used_bytes,omitempty"`
+	DiskVolumeUsedPercent float64 `json:"disk_volume_used_percent,omitempty"`
+	DiskHits              int64   `json:"disk_hits"`
+	DiskMisses            int64   `json:"disk_misses"`
+	HitRate               float64 `json:"hit_rate"`
 }
 
 type memEntry struct {
@@ -42,10 +46,13 @@ type TieredCache struct {
 	memItems     map[string]*list.Element
 	memLRU       *list.List
 
-	diskDir      string
-	diskMaxBytes int64
-	diskMu       sync.Mutex
-	evictAccum   int64
+	diskDir        string
+	diskMaxBytes   int64
+	diskMaxPercent float64
+	diskMu         sync.Mutex
+	evictAccum     int64
+	evictRunning   atomic.Bool
+	volumeUsageFn  func(string) (VolumeUsage, error)
 
 	memHits    atomic.Int64
 	memMisses  atomic.Int64
@@ -58,11 +65,12 @@ func NewTieredCache(memMaxBytes int64, diskDir string, diskMaxBytes int64) *Tier
 		_ = os.MkdirAll(diskDir, 0o755)
 	}
 	return &TieredCache{
-		memMaxBytes:  memMaxBytes,
-		memItems:     make(map[string]*list.Element),
-		memLRU:       list.New(),
-		diskDir:      diskDir,
-		diskMaxBytes: diskMaxBytes,
+		memMaxBytes:   memMaxBytes,
+		memItems:      make(map[string]*list.Element),
+		memLRU:        list.New(),
+		diskDir:       diskDir,
+		diskMaxBytes:  diskMaxBytes,
+		volumeUsageFn: DiskVolumeUsage,
 	}
 }
 
@@ -89,7 +97,7 @@ func (c *TieredCache) Get(hash string) ([]byte, bool) {
 	}
 
 	// 2. Disk LRU
-	if c.diskDir != "" && c.getDiskMax() > 0 {
+	if c.isDiskEnabled() {
 		p := filepath.Join(c.diskDir, hash)
 		if raw, err := os.ReadFile(p); err == nil {
 			if aran.BlockHash(raw) == hash {
@@ -144,13 +152,34 @@ func (c *TieredCache) evictMemLocked() {
 }
 
 func (c *TieredCache) putDisk(hash string, data []byte) {
-	if c.diskDir == "" || c.getDiskMax() <= 0 {
+	if !c.isDiskEnabled() {
 		return
 	}
 	dest := filepath.Join(c.diskDir, hash)
 	if _, err := os.Stat(dest); err == nil {
 		return
 	}
+
+	c.diskMu.Lock()
+	pct := c.diskMaxPercent
+	limit := c.diskMaxBytes
+	c.diskMu.Unlock()
+
+	nearWatermark := false
+	if pct > 0 {
+		if usage, err := c.getVolumeUsage(); err == nil && usage.TotalBytes > 0 {
+			targetUsed := int64(float64(usage.TotalBytes) * pct / 100.0)
+			if usage.UsedBytes+int64(len(data)) > targetUsed {
+				nearWatermark = true
+				// If the disk is already over watermark and has no cached blocks left to evict
+				// (meaning other files own the disk), skip writing to avoid filling the volume.
+				if usage.UsedBytes >= targetUsed && !c.hasAnyDiskBlock() {
+					return
+				}
+			}
+		}
+	}
+
 	tmp, err := os.CreateTemp(c.diskDir, hash+".*.tmp")
 	if err != nil {
 		return
@@ -170,19 +199,127 @@ func (c *TieredCache) putDisk(hash string, data []byte) {
 
 	c.diskMu.Lock()
 	c.evictAccum += int64(len(data))
-	limit := c.diskMaxBytes
-	threshold := limit / 8
-	if threshold < 1<<20 {
-		threshold = 1 << 20
-	}
-	shouldEvict := limit > 0 && c.evictAccum >= threshold
-	if shouldEvict {
-		c.evictAccum = 0
+	var shouldEvict bool
+	if pct > 0 {
+		if nearWatermark || c.evictAccum >= 16<<20 {
+			c.evictAccum = 0
+			shouldEvict = true
+		}
+	} else {
+		threshold := limit / 8
+		if threshold < 1<<20 {
+			threshold = 1 << 20
+		}
+		if limit > 0 && c.evictAccum >= threshold {
+			c.evictAccum = 0
+			shouldEvict = true
+		}
 	}
 	c.diskMu.Unlock()
 
 	if shouldEvict {
-		go c.evictDisk(limit)
+		go c.EnforceDiskLimits()
+	}
+}
+
+func (c *TieredCache) getVolumeUsage() (VolumeUsage, error) {
+	fn := c.volumeUsageFn
+	if fn == nil {
+		fn = DiskVolumeUsage
+	}
+	return fn(c.diskDir)
+}
+
+func (c *TieredCache) isDiskEnabled() bool {
+	if c.diskDir == "" {
+		return false
+	}
+	c.diskMu.Lock()
+	ok := c.diskMaxBytes > 0 || c.diskMaxPercent > 0
+	c.diskMu.Unlock()
+	return ok
+}
+
+func (c *TieredCache) hasAnyDiskBlock() bool {
+	entries, err := os.ReadDir(c.diskDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Type().IsRegular() && aran.ValidateHash(e.Name()) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// EnforceDiskLimits enforces either the dynamic volume percentage watermark or
+// the fixed byte cap using LRU (oldest ModTime first). Safe for periodic calls.
+func (c *TieredCache) EnforceDiskLimits() {
+	if c.diskDir == "" {
+		return
+	}
+	if !c.evictRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.evictRunning.Store(false)
+
+	c.diskMu.Lock()
+	pct := c.diskMaxPercent
+	maxBytes := c.diskMaxBytes
+	c.diskMu.Unlock()
+
+	if pct > 0 {
+		c.evictDiskByPercent(pct)
+		return
+	}
+	if maxBytes > 0 {
+		c.evictDisk(maxBytes)
+	}
+}
+
+func (c *TieredCache) evictDiskByPercent(maxPercent float64) {
+	if c.diskDir == "" || maxPercent <= 0 {
+		return
+	}
+	usage, err := c.getVolumeUsage()
+	if err != nil || usage.TotalBytes <= 0 {
+		return
+	}
+	targetUsed := int64(float64(usage.TotalBytes) * maxPercent / 100.0)
+	if usage.UsedBytes <= targetUsed {
+		return
+	}
+	toFree := usage.UsedBytes - targetUsed
+	entries, err := os.ReadDir(c.diskDir)
+	if err != nil {
+		return
+	}
+	type diskFile struct {
+		name string
+		size int64
+		mod  time.Time
+	}
+	var files []diskFile
+	for _, e := range entries {
+		if !e.Type().IsRegular() || aran.ValidateHash(e.Name()) != nil {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, diskFile{name: e.Name(), size: fi.Size(), mod: fi.ModTime()})
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	var freed int64
+	for _, f := range files {
+		if freed >= toFree {
+			break
+		}
+		if err := os.Remove(filepath.Join(c.diskDir, f.name)); err == nil {
+			freed += f.size
+		}
 	}
 }
 
@@ -238,7 +375,7 @@ func (c *TieredCache) getDiskMax() int64 {
 	return c.diskMaxBytes
 }
 
-// SetLimits hot-updates memory and/or disk LRU limits (negative values keep current limit).
+// SetLimits hot-updates memory and/or fixed disk LRU limits (negative values keep current limit).
 func (c *TieredCache) SetLimits(memMaxBytes, diskMaxBytes int64) {
 	if memMaxBytes >= 0 {
 		c.mu.Lock()
@@ -249,10 +386,30 @@ func (c *TieredCache) SetLimits(memMaxBytes, diskMaxBytes int64) {
 	if diskMaxBytes >= 0 {
 		c.diskMu.Lock()
 		c.diskMaxBytes = diskMaxBytes
+		c.diskMaxPercent = 0
 		c.diskMu.Unlock()
 		if c.diskDir != "" && diskMaxBytes > 0 {
-			go c.evictDisk(diskMaxBytes)
+			go c.EnforceDiskLimits()
 		}
+	}
+}
+
+// SetDiskLimit hot-updates the disk cache policy to either a dynamic volume
+// percentage watermark (when maxPercent > 0) or a fixed byte cap (when maxPercent == 0).
+func (c *TieredCache) SetDiskLimit(maxBytes int64, maxPercent float64) {
+	c.diskMu.Lock()
+	if maxPercent > 0 {
+		c.diskMaxPercent = maxPercent
+		c.diskMaxBytes = 0
+	} else {
+		c.diskMaxPercent = 0
+		if maxBytes >= 0 {
+			c.diskMaxBytes = maxBytes
+		}
+	}
+	c.diskMu.Unlock()
+	if c.isDiskEnabled() {
+		go c.EnforceDiskLimits()
 	}
 }
 
@@ -286,9 +443,12 @@ func (c *TieredCache) Stats() CacheStats {
 
 	c.diskMu.Lock()
 	diskMax := c.diskMaxBytes
+	diskMaxPct := c.diskMaxPercent
 	c.diskMu.Unlock()
 
 	var diskBytes int64
+	var volTotal, volUsed int64
+	var volUsedPct float64
 	if c.diskDir != "" {
 		if entries, err := os.ReadDir(c.diskDir); err == nil {
 			for _, e := range entries {
@@ -297,6 +457,19 @@ func (c *TieredCache) Stats() CacheStats {
 						diskBytes += fi.Size()
 					}
 				}
+			}
+		}
+		if usage, err := c.getVolumeUsage(); err == nil && usage.TotalBytes > 0 {
+			volTotal = usage.TotalBytes
+			volUsed = usage.UsedBytes
+			volUsedPct = usage.UsedPercent
+			if diskMaxPct > 0 {
+				targetUsed := int64(float64(usage.TotalBytes) * diskMaxPct / 100.0)
+				effective := diskBytes + (targetUsed - usage.UsedBytes)
+				if effective < 0 {
+					effective = 0
+				}
+				diskMax = effective
 			}
 		}
 	}
@@ -315,16 +488,20 @@ func (c *TieredCache) Stats() CacheStats {
 	}
 
 	return CacheStats{
-		MemBytes:     memCur,
-		MemMaxBytes:  memMax,
-		MemItems:     memCount,
-		MemHits:      mh,
-		MemMisses:    mm,
-		DiskDir:      c.diskDir,
-		DiskBytes:    diskBytes,
-		DiskMaxBytes: diskMax,
-		DiskHits:     dh,
-		DiskMisses:   dm,
-		HitRate:      hitRate,
+		MemBytes:              memCur,
+		MemMaxBytes:           memMax,
+		MemItems:              memCount,
+		MemHits:               mh,
+		MemMisses:             mm,
+		DiskDir:               c.diskDir,
+		DiskBytes:             diskBytes,
+		DiskMaxBytes:          diskMax,
+		DiskMaxPercent:        diskMaxPct,
+		DiskVolumeTotalBytes:  volTotal,
+		DiskVolumeUsedBytes:   volUsed,
+		DiskVolumeUsedPercent: volUsedPct,
+		DiskHits:              dh,
+		DiskMisses:            dm,
+		HitRate:               hitRate,
 	}
 }
