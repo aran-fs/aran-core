@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,8 +7,23 @@ name = "aran-core"
 version = "0.2.0"
 description = "Reference Python SDK for the Aran (.Aran) encrypted block-storage ecosystem: AES-GCM/AES-GCM-DET, FIPS 203 ML-KEM key_wrap, legacy ciphers, and UDP P2P block swarm."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 requires-python = ">=3.10"
+authors = [
+    { name = "Aran Contributors" },
+]
+keywords = ["aran", "encryption", "block-storage", "aes-gcm", "ml-kem", "post-quantum", "p2p"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+    "Topic :: System :: Archiving",
+]
 dependencies = [
     "pycryptodomex>=3.20.0",
 ]
@@ -29,6 +44,8 @@ dev = [
 [project.urls]
 Homepage = "https://aran.ivjn.us"
 Repository = "https://github.com/aran-fs/aran-core"
+Documentation = "https://github.com/aran-fs/aran-core/blob/main/docs/ARAN-FORMAT.md"
+Issues = "https://github.com/aran-fs/aran-core/issues"
 
 [tool.setuptools.packages.find]
 include = ["aran_core*"]

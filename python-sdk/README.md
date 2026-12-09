@@ -10,9 +10,9 @@ Reference Python SDK for the **Aran** (`.Aran`) encrypted block-storage ecosyste
 ## Installation
 
 ```bash
-pip install ./python-sdk
+pip install aran-core
 # With optional legacy ciphers (Blowfish, SM4, RSA):
-pip install "./python-sdk[legacy]"
+pip install "aran-core[legacy]"
 ```
 
 ## Quick Example

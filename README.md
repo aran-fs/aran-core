@@ -67,9 +67,9 @@ dependencies {
 Reference Python engine (`aran-core`) with all 7 cipher methods, zero-dependency pure-Python FIPS 203 `ML-KEM-768/1024`, `AranFileDefine` / `AranBlockDefine` random-access API, and pure-stdlib UDP P2P resolver. See [`python-sdk/README.md`](python-sdk/README.md).
 
 ```bash
-pip install ./python-sdk
+pip install aran-core
 # Optional legacy ciphers (Blowfish, SM4, RSA):
-pip install "./python-sdk[legacy]"
+pip install "aran-core[legacy]"
 ```
 
 ## 5. JavaScript / TypeScript SDK (`js-sdk/`)
