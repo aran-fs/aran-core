@@ -6,7 +6,7 @@
 //! and then find the block on disk, so it is downloaded once. Eviction removes the
 //! oldest entries while over the size cap or while free space is low (mirrors the
 //! Android Agent's `AranBlockCache`).
-use super::source::{verify, BlockSource, BoxFuture, FetchError};
+use super::source::{verify_any, BlockSource, BoxFuture, FetchError};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -89,16 +89,7 @@ impl DiskCache {
         let dir = self.dir.clone();
         let max = self.max_bytes;
         tokio::task::spawn_blocking(move || {
-            let used: u64 = std::fs::read_dir(&dir)
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter_map(|entry| entry.metadata().ok())
-                        .filter(|metadata| metadata.is_file())
-                        .map(|metadata| metadata.len())
-                        .sum()
-                })
-                .unwrap_or(0);
+            let used: u64 = block_files(&dir).into_iter().map(|(_, size)| size).sum();
             max.saturating_sub(used) >= max.div_ceil(5)
         })
         .await
@@ -131,12 +122,12 @@ impl DiskCache {
         lock
     }
 
-    async fn read(&self, block: &str, size: usize) -> Option<Vec<u8>> {
+    async fn read_any(&self, block: &str, sizes: &[usize]) -> Option<Vec<u8>> {
         let path = self.dir.join(block);
         let metadata = tokio::fs::metadata(&path).await.ok()?;
-        if metadata.len() == size as u64 {
+        if sizes.iter().any(|&size| metadata.len() == size as u64) {
             if let Ok(bytes) = tokio::fs::read(&path).await {
-                if let Ok(bytes) = verify(bytes, block, size) {
+                if let Ok(bytes) = verify_any(bytes, block, sizes) {
                     // Refresh the LRU position; failure only ages the entry early.
                     let _ = std::fs::File::options()
                         .append(true)
@@ -190,17 +181,27 @@ impl DiskCache {
         size: usize,
         upstream: &dyn BlockSource,
     ) -> Result<Vec<u8>, FetchError> {
-        if let Some(hit) = self.read(block, size).await {
+        self.fetch_any(block, &[size], upstream).await
+    }
+
+    /// Serves `block` matching any acceptable size in `sizes`.
+    pub async fn fetch_any(
+        &self,
+        block: &str,
+        sizes: &[usize],
+        upstream: &dyn BlockSource,
+    ) -> Result<Vec<u8>, FetchError> {
+        if let Some(hit) = self.read_any(block, sizes).await {
             return Ok(hit);
         }
         let lock = self.lock(block);
         let _guard = lock.lock().await;
         // Whoever held the lock may have stored it meanwhile.
-        if let Some(hit) = self.read(block, size).await {
+        if let Some(hit) = self.read_any(block, sizes).await {
             return Ok(hit);
         }
-        let bytes = upstream.fetch(block, size).await?;
-        let bytes = verify(bytes, block, size)?;
+        let bytes = upstream.fetch_any(block, sizes).await?;
+        let bytes = verify_any(bytes, block, sizes)?;
         self.store(block, &bytes).await;
         // The first cached block makes seeding worthwhile (desktop resident node).
         super::p2p::cache_filled();
@@ -241,6 +242,18 @@ impl DiskCache {
     }
 }
 
+fn is_block_name(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_partial_name(name: &str) -> bool {
+    name.split_once(".partial-").is_some_and(|(hash, suffix)| {
+        is_block_name(hash)
+            && suffix.len() == 16
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+    })
+}
+
 /// Complete block files (named by their 40-hex hash) and their sizes.
 fn block_files(dir: &Path) -> Vec<(PathBuf, u64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -250,8 +263,7 @@ fn block_files(dir: &Path) -> Vec<(PathBuf, u64)> {
         .flatten()
         .filter(|entry| {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            name.len() == 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
+            name.to_str().is_some_and(is_block_name)
         })
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;
@@ -274,11 +286,18 @@ fn evict_dir(dir: &Path, max_bytes: u64) {
         if !metadata.is_file() {
             continue;
         }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
         let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if entry.file_name().to_string_lossy().contains(".partial-") {
+        if is_partial_name(name) {
             if now.duration_since(modified).unwrap_or_default() > STALE_PARTIAL {
                 let _ = std::fs::remove_file(entry.path());
             }
+            continue;
+        }
+        if !is_block_name(name) {
             continue;
         }
         total += metadata.len();
@@ -309,6 +328,14 @@ impl BlockSource for Cached {
         size: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
         Box::pin(self.cache.fetch(block, size, self.upstream.as_ref()))
+    }
+
+    fn fetch_any<'a>(
+        &'a self,
+        block: &'a str,
+        sizes: &'a [usize],
+    ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+        Box::pin(self.cache.fetch_any(block, sizes, self.upstream.as_ref()))
     }
 }
 
@@ -404,7 +431,9 @@ mod tests {
             let file = std::fs::File::options().append(true).open(&path).unwrap();
             file.set_modified(now - Duration::from_secs(age)).unwrap();
         }
-        let partial = dir.path().join("X.partial-1");
+        let partial = dir
+            .path()
+            .join(format!("{:040}.partial-{:016x}", 9, 1u64));
         std::fs::write(&partial, b"x").unwrap();
         std::fs::File::options()
             .append(true)
@@ -412,12 +441,15 @@ mod tests {
             .unwrap()
             .set_modified(now - Duration::from_secs(7200))
             .unwrap();
+        // Unrelated files in a shared directory must never be counted or deleted.
+        let unrelated = dir.path().join("keep-me.txt");
+        std::fs::write(&unrelated, vec![7u8; 500]).unwrap();
         evict_dir(dir.path(), 150);
         let mut left: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, vec![format!("{:040}", 2)]);
+        assert_eq!(left, vec![format!("{:040}", 2), "keep-me.txt".to_string()]);
     }
 }

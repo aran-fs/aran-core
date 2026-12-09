@@ -33,8 +33,9 @@ internal class Seeder(
     private class Fragment(
         val requestId: Int,
         val hashBytes: ByteArray,
-        val block: ByteArray,
+        val payload: ByteArray,
         val index: Int,
+        val total: Int,
         val to: InetSocketAddress,
     )
     private val jobs = ArrayBlockingQueue<Job>(SEED_QUEUE)
@@ -109,7 +110,7 @@ internal class Seeder(
         refill(rate)
         while (wanQueue.isNotEmpty() && !closed) {
             val next = wanQueue.first()
-            val size = fragmentLength(next.block.size, next.index)
+            val size = next.payload.size
             if (tokens < size) break
             tokens -= size
             sendFragment(wanQueue.removeFirst(), false)
@@ -129,7 +130,7 @@ internal class Seeder(
         if (rate == 0L || !seeding.wan || !seeding.enabled) return 0
         refill(rate)
         val next = wanQueue.first()
-        val missing = fragmentLength(next.block.size, next.index) - tokens
+        val missing = next.payload.size - tokens
         return if (missing <= 0) 0 else (missing / rate * 1e9).toLong().coerceIn(1_000_000L, 100_000_000L)
     }
 
@@ -141,7 +142,10 @@ internal class Seeder(
         val hashBytes = job.hash.toByteArray(Charsets.US_ASCII)
         for (index in indices) {
             if (queue.size >= SEED_QUEUE) break
-            queue.addLast(Fragment(job.requestId, hashBytes, block, index, job.to))
+            val offset = index * Wire.FRAGMENT_BYTES
+            val length = fragmentLength(block.size, index)
+            val payload = block.copyOfRange(offset, offset + length)
+            queue.addLast(Fragment(job.requestId, hashBytes, payload, index, total, job.to))
         }
     }
 
@@ -164,19 +168,16 @@ internal class Seeder(
     }
 
     private fun sendFragment(fragment: Fragment, lan: Boolean) {
-        val block = fragment.block
-        val total = (block.size + Wire.FRAGMENT_BYTES - 1) / Wire.FRAGMENT_BYTES
-        val length = fragmentLength(block.size, fragment.index)
         val datagram = Wire.encodeFragment(
             fragment.requestId,
             fragment.hashBytes,
             fragment.index,
-            total,
-            block,
-            fragment.index * Wire.FRAGMENT_BYTES,
-            length
+            fragment.total,
+            fragment.payload,
+            0,
+            fragment.payload.size
         )
-        if (transport.send(datagram, fragment.to)) stats.recordUpload(length, lan)
+        if (transport.send(datagram, fragment.to)) stats.recordUpload(fragment.payload.size, lan)
     }
 
     private fun fragmentLength(size: Int, index: Int) = minOf(Wire.FRAGMENT_BYTES, size - index * Wire.FRAGMENT_BYTES)

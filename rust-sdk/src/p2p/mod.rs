@@ -627,9 +627,17 @@ impl P2p {
             registered: AtomicBool::new(false),
             seeder,
         });
-        let mut tasks = vec![tokio::spawn(inner.clone().receive()).abort_handle()];
+        struct AbortGuard(Vec<tokio::task::AbortHandle>);
+        impl Drop for AbortGuard {
+            fn drop(&mut self) {
+                for task in &self.0 {
+                    task.abort();
+                }
+            }
+        }
+        let mut guard = AbortGuard(vec![tokio::spawn(inner.clone().receive()).abort_handle()]);
         if let Some((jobs, store)) = jobs {
-            tasks.push(
+            guard.0.push(
                 tokio::spawn(seed::serve(Arc::downgrade(&inner), jobs, store)).abort_handle(),
             );
         }
@@ -653,12 +661,13 @@ impl P2p {
             let worker = inner.clone();
             let lifecycle = discovery.clone();
             let register = config.register;
-            tasks.push(
+            guard.0.push(
                 tokio::spawn(async move { maintain(worker, lifecycle, register).await })
                     .abort_handle(),
             );
             shared_discovery = Some(discovery);
         }
+        let tasks = std::mem::take(&mut guard.0);
         Ok(Arc::new(Self {
             inner,
             tasks,
@@ -885,6 +894,7 @@ impl BlockSource for P2p {
 /// Builds a node config from the operator's request. Static peers may be
 /// hostnames; they resolve here (bounded), never on the block fetch path.
 pub async fn config(p2p: &P2pGroup) -> Result<Config> {
+    ensure!(!p2p.disabled, "P2P is disabled for this source");
     let discovery = match &p2p.discovery {
         Some(url) => {
             let url = url::Url::parse(url).context("Invalid P2P discovery URL")?;
@@ -962,6 +972,7 @@ fn registry() -> &'static tokio::sync::Mutex<Registry> {
 
 /// The node for these settings, shared with other sessions using the same group.
 pub async fn acquire(p2p: &P2pGroup) -> Result<Arc<P2p>> {
+    ensure!(!p2p.disabled, "P2P is disabled for this source");
     ensure!(settings().enabled, "P2P is disabled on this device");
     let key = key_of(p2p);
     let mut registry = registry().lock().await;
@@ -1106,17 +1117,23 @@ pub async fn status() -> P2pStatus {
 }
 
 // ---------------------------------------------------------------------------
-// Seeding store: the disk block cache plus the meta pools of open local sessions
+// Seeding store: the disk block cache plus explicitly opted-in local session pools
 
-fn pools() -> &'static Mutex<Vec<Weak<PathBuf>>> {
-    static POOLS: std::sync::OnceLock<Mutex<Vec<Weak<PathBuf>>>> = std::sync::OnceLock::new();
+/// Scoped local `meta/` pool offer, restricted to the manifest's block hashes.
+pub struct PoolOffer {
+    dir: PathBuf,
+    hashes: std::collections::HashSet<String>,
+}
+
+fn pools() -> &'static Mutex<Vec<Weak<PoolOffer>>> {
+    static POOLS: std::sync::OnceLock<Mutex<Vec<Weak<PoolOffer>>>> = std::sync::OnceLock::new();
     POOLS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Offers a local `.Aran` session's `meta/` directory to the seeder while the
-/// returned handle lives.
-pub fn offer_pool(dir: PathBuf) -> Arc<PathBuf> {
-    let handle = Arc::new(dir);
+/// Offers a local `.Aran` session's `meta/` blocks (limited to `hashes`) to the
+/// seeder while the returned handle lives.
+pub fn offer_pool(dir: PathBuf, hashes: std::collections::HashSet<String>) -> Arc<PoolOffer> {
+    let handle = Arc::new(PoolOffer { dir, hashes });
     let mut pools = pools().lock().unwrap();
     pools.retain(|pool| pool.strong_count() > 0);
     pools.push(Arc::downgrade(&handle));
@@ -1136,14 +1153,17 @@ impl BlockStore for DesktopStore {
                     return Some(bytes);
                 }
             }
-            let dirs: Vec<Arc<PathBuf>> = pools()
+            let offers: Vec<Arc<PoolOffer>> = pools()
                 .lock()
                 .unwrap()
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect();
-            for dir in dirs {
-                let path = dir.join(hash);
+            for offer in offers {
+                if !offer.hashes.contains(hash) {
+                    continue;
+                }
+                let path = offer.dir.join(hash);
                 let Ok(metadata) = tokio::fs::metadata(&path).await else {
                     continue;
                 };

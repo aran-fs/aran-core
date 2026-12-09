@@ -88,6 +88,7 @@ internal class Discovery(private val options: AranP2pOptions, private val peerId
     private fun <Value> dispatch(call: DiscoveryCall<Value>, action: (DiscoveryCall<Value>) -> Value) {
         try {
             DiscoveryWorkers.executor.execute {
+                var inlineRetire: DiscoveryCall<Unit>? = null
                 val outcome = try {
                     call.checkActive()
                     val value = action(call)
@@ -95,7 +96,17 @@ internal class Discovery(private val options: AranP2pOptions, private val peerId
                     Result.success(value)
                 } catch (failure: IOException) { Result.failure(failure) }
                 catch (failure: RuntimeException) { Result.failure(IOException("Discovery operation failed", failure)) }
-                finally { synchronized(lifecycle) { if (active === call) active = null } }
+                finally {
+                    inlineRetire = synchronized(lifecycle) {
+                        if (active === call) active = null
+                        if (closed && registered && !retirementAttempted && active == null) {
+                            retirementAttempted = true
+                            DiscoveryCall<Unit>(2000).also { active = it }
+                        } else {
+                            null
+                        }
+                    }
+                }
                 outcome.fold({ value ->
                     if (call.completion.complete(value)) lastError = null
                 }, { failure ->
@@ -103,7 +114,7 @@ internal class Discovery(private val options: AranP2pOptions, private val peerId
                     lastError = error
                     call.cancel(error)
                 })
-                retireAsync()
+                inlineRetire?.let(::runUnregister)
             }
         } catch (failure: RejectedExecutionException) {
             synchronized(lifecycle) { if (active === call) active = null }
@@ -113,16 +124,40 @@ internal class Discovery(private val options: AranP2pOptions, private val peerId
         }
     }
 
+    private fun runUnregister(call: DiscoveryCall<Unit>) {
+        val outcome = try {
+            val value = requireOk(http.request(call, DiscoveryRequest("DELETE", "/unregister", buildJsonObject {
+                put("group", options.group); put("token", options.token); put("id", peerId)
+            })))
+            Result.success(value)
+        } catch (failure: IOException) { Result.failure(failure) }
+        catch (failure: RuntimeException) { Result.failure(IOException("Discovery operation failed", failure)) }
+        finally { synchronized(lifecycle) { if (active === call) active = null } }
+        outcome.fold({ value ->
+            if (call.completion.complete(value)) lastError = null
+        }, { failure ->
+            val error = failure as? IOException ?: IOException("Discovery operation failed", failure)
+            lastError = error
+            call.cancel(error)
+        })
+    }
+
     private fun retireAsync() {
         val call = synchronized(lifecycle) {
             if (!closed || !registered || retirementAttempted || active != null) return
             retirementAttempted = true
             DiscoveryCall<Unit>(2000).also { active = it }
         }
-        dispatch(call) {
-            requireOk(http.request(it, DiscoveryRequest("DELETE", "/unregister", buildJsonObject {
-                put("group", options.group); put("token", options.token); put("id", peerId)
-            })))
+        try {
+            DiscoveryWorkers.executor.execute { runUnregister(call) }
+        } catch (failure: RejectedExecutionException) {
+            synchronized(lifecycle) {
+                if (active === call) active = null
+                retirementAttempted = false
+            }
+            val error = IOException("Shared discovery workers are saturated", failure)
+            lastError = error
+            call.cancel(error)
         }
     }
 

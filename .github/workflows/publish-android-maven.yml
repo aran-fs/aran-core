@@ -7,12 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish (e.g. 0.1.3)'
+        description: 'Version to publish (e.g. 0.1.4)'
         required: true
         type: string
 
 permissions:
   contents: write
+
+concurrency:
+  group: publish-android-maven
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -22,11 +26,18 @@ jobs:
 
       - name: Determine version
         id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          if [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION#v}"
           else
-            VERSION="${GITHUB_REF_NAME#v}"
+            VERSION="${REF_NAME#v}"
+          fi
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "Invalid version format: ${VERSION}" >&2
+            exit 1
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
@@ -48,6 +59,8 @@ jobs:
           ./gradlew :aran:testDebugUnitTest :aran:lintDebug
 
       - name: Prepare maven branch checkout
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           REPO_DIR="${RUNNER_TEMP}/maven-repo"
           rm -rf "$REPO_DIR"
@@ -58,24 +71,26 @@ jobs:
             git -C "$REPO_DIR" init -b maven
             git -C "$REPO_DIR" remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           fi
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish Maven artifacts to local repo
         working-directory: android-sdk
+        env:
+          ARAN_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           ./gradlew :aran:publishReleasePublicationToLocalRepoRepository \
-            -ParanVersion="${{ steps.ver.outputs.version }}" \
-            -PmavenRepoDir="${RUNNER_TEMP}/maven-repo"
+            "-ParanVersion=${ARAN_VERSION}" \
+            "-PmavenRepoDir=${RUNNER_TEMP}/maven-repo"
 
       - name: Push maven branch
+        env:
+          ARAN_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           REPO_DIR="${RUNNER_TEMP}/maven-repo"
           git -C "$REPO_DIR" config user.name "github-actions[bot]"
           git -C "$REPO_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$REPO_DIR" add -A
           if ! git -C "$REPO_DIR" diff --cached --quiet; then
-            git -C "$REPO_DIR" commit -m "Publish org.fos.aran:aran:${{ steps.ver.outputs.version }}"
+            git -C "$REPO_DIR" commit -m "Publish org.fos.aran:aran:${ARAN_VERSION}"
             git -C "$REPO_DIR" push -u origin maven
           else
             echo "No changes to publish."
@@ -85,14 +100,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
-          VERSION="${{ steps.ver.outputs.version }}"
           AAR_SRC="${RUNNER_TEMP}/maven-repo/org/fos/aran/aran/${VERSION}/aran-${VERSION}.aar"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$AAR_SRC" --clobber
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${AAR_SRC}" --clobber
           else
-            gh release create "$TAG" "$AAR_SRC" \
-              --title "$TAG" \
-              --notes "Aran Core ${TAG} (Go packages + Android SDK \`org.fos.aran:aran:${VERSION}\`)."
+            gh release create "${TAG}" "${AAR_SRC}" \
+              --title "${TAG}" \
+              --notes "Aran Core ${TAG} (Go packages + Rust crate + Android SDK \`org.fos.aran:aran:${VERSION}\`)."
           fi

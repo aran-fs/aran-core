@@ -97,10 +97,15 @@ impl FetchError {
 }
 
 pub fn verify(bytes: Vec<u8>, block: &str, size: usize) -> Result<Vec<u8>, FetchError> {
-    if bytes.len() != size {
+    verify_any(bytes, block, &[size])
+}
+
+pub fn verify_any(bytes: Vec<u8>, block: &str, sizes: &[usize]) -> Result<Vec<u8>, FetchError> {
+    if !sizes.contains(&bytes.len()) {
         return Err(FetchError::SizeMismatch(format!(
-            "Block {block} is {} bytes, expected {size}",
-            bytes.len()
+            "Block {block} is {} bytes, expected {:?}",
+            bytes.len(),
+            sizes
         )));
     }
     let actual = hash(&bytes);
@@ -120,6 +125,33 @@ pub trait BlockSource: Send + Sync {
         size: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>>;
 
+    /// Returns the verified ciphertext of `block`, accepting any length in `sizes`.
+    fn fetch_any<'a>(
+        &'a self,
+        block: &'a str,
+        sizes: &'a [usize],
+    ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+        Box::pin(async move {
+            if sizes.is_empty() {
+                return Err(FetchError::Fatal("No acceptable block sizes".into()));
+            }
+            let mut errors = Vec::with_capacity(sizes.len());
+            for &size in sizes {
+                match self.fetch(block, size).await {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error) => errors.push(error),
+                }
+            }
+            let error = errors
+                .iter()
+                .find(|error| !error.is_size_mismatch())
+                .or(errors.last())
+                .cloned()
+                .expect("at least one ciphertext size");
+            Err(error)
+        })
+    }
+
     /// Label for this source in a `Fallback` failure list.
     fn name(&self) -> &'static str {
         "source"
@@ -135,11 +167,19 @@ impl BlockSource for Fallback {
         block: &'a str,
         size: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+        Box::pin(async move { self.fetch_any(block, &[size]).await })
+    }
+
+    fn fetch_any<'a>(
+        &'a self,
+        block: &'a str,
+        sizes: &'a [usize],
+    ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
         Box::pin(async move {
             let mut errors = Vec::new();
             for source in &self.0 {
-                match source.fetch(block, size).await {
-                    Ok(bytes) => return verify(bytes, block, size),
+                match source.fetch_any(block, sizes).await {
+                    Ok(bytes) => return verify_any(bytes, block, sizes),
                     Err(error) => errors.push((source.name(), error)),
                 }
             }
@@ -170,11 +210,19 @@ impl BlockSource for Race {
         block: &'a str,
         size: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+        Box::pin(async move { self.fetch_any(block, &[size]).await })
+    }
+
+    fn fetch_any<'a>(
+        &'a self,
+        block: &'a str,
+        sizes: &'a [usize],
+    ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
         Box::pin(async move {
             let stats = super::p2p::stats();
             let http = async {
-                let bytes = self.http.fetch(block, size).await?;
-                verify(bytes, block, size)
+                let bytes = self.http.fetch_any(block, sizes).await?;
+                verify_any(bytes, block, sizes)
             };
             let Some(p2p) = &self.p2p else {
                 let bytes = http.await?;
@@ -182,8 +230,8 @@ impl BlockSource for Race {
                 return Ok(bytes);
             };
             let p2p = async {
-                let bytes = p2p.fetch(block, size).await?;
-                verify(bytes, block, size)
+                let bytes = p2p.fetch_any(block, sizes).await?;
+                verify_any(bytes, block, sizes)
             };
             tokio::pin!(http);
             tokio::pin!(p2p);
@@ -238,10 +286,19 @@ impl BlockSource for LocalPool {
         block: &'a str,
         size: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+        Box::pin(async move { self.fetch_any(block, &[size]).await })
+    }
+
+    fn fetch_any<'a>(
+        &'a self,
+        block: &'a str,
+        sizes: &'a [usize],
+    ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
         Box::pin(async move {
             let path = self.0.join(block);
             match tokio::fs::metadata(&path).await {
-                Ok(metadata) if metadata.is_file() && metadata.len() == size as u64 => {}
+                Ok(metadata)
+                    if metadata.is_file() && sizes.iter().any(|&s| metadata.len() == s as u64) => {}
                 Ok(metadata) if !metadata.is_file() => {
                     return Err(FetchError::Integrity(format!(
                         "Local block {} is not a regular file",
@@ -250,9 +307,10 @@ impl BlockSource for LocalPool {
                 }
                 Ok(metadata) => {
                     return Err(FetchError::SizeMismatch(format!(
-                        "Local block {} is {} bytes, expected {size}",
+                        "Local block {} is {} bytes, expected {:?}",
                         path.display(),
-                        metadata.len()
+                        metadata.len(),
+                        sizes
                     )))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -274,7 +332,7 @@ impl BlockSource for LocalPool {
                     path.display()
                 ))
             })?;
-            verify(bytes, block, size)
+            verify_any(bytes, block, sizes)
         })
     }
 
@@ -548,11 +606,20 @@ impl BlockSource for HttpMirrors {
         block: &'a str,
         size: usize,
     ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+        Box::pin(async move { self.fetch_any(block, &[size]).await })
+    }
+
+    fn fetch_any<'a>(
+        &'a self,
+        block: &'a str,
+        sizes: &'a [usize],
+    ) -> BoxFuture<'a, Result<Vec<u8>, FetchError>> {
+        let max_size = sizes.iter().copied().max().unwrap_or(0);
         Box::pin(self.attempt(move |index| {
             let url = self.blocks[index].join(block);
             Box::pin(async move {
                 let url = url.map_err(|e| FetchError::Fatal(e.to_string()))?;
-                verify(self.get(url, size).await?, block, size)
+                verify_any(self.get(url, max_size).await?, block, sizes)
             })
         }))
     }

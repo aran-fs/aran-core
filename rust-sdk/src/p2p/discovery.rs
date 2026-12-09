@@ -169,12 +169,11 @@ impl Discovery {
             root.get("ok").and_then(|v| v.as_bool()) == Some(true),
             "Discovery refused registration"
         );
-        Ok(Registration {
-            stun: root
-                .get("udp_addr")
-                .and_then(|v| v.as_str())
-                .and_then(numeric_endpoint),
-        })
+        let stun = match root.get("udp_addr").and_then(|v| v.as_str()) {
+            Some(addr) => resolve_stun(addr).await,
+            None => None,
+        };
+        Ok(Registration { stun })
     }
 
     pub async fn heartbeat(&self, port: u16, candidates: &[SocketAddr]) -> Result<()> {
@@ -258,4 +257,17 @@ pub fn host_candidates(port: u16) -> Vec<SocketAddr> {
     }
     out.truncate(MAX_HOST_CANDIDATES);
     out
+}
+
+async fn resolve_stun(addr: &str) -> Option<SocketAddr> {
+    if let Some(numeric) = numeric_endpoint(addr) {
+        return Some(numeric);
+    }
+    let resolved = tokio::time::timeout(TIMEOUT, tokio::net::lookup_host(addr))
+        .await
+        .ok()?
+        .ok()?;
+    resolved
+        .into_iter()
+        .find(|a| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast())
 }

@@ -98,7 +98,11 @@ pub fn is_aran(source: &str) -> bool {
 fn plain_name(source: &str) -> String {
     let path = source.split(['?', '#']).next().unwrap_or_default();
     let last = path.rsplit(['/', '\\']).next().unwrap_or_default();
-    let stem = &last[..last.len().saturating_sub(5)];
+    let stem = if is_aran(last) {
+        &last[..last.len() - 5]
+    } else {
+        last
+    };
     let name: String = stem
         .chars()
         .map(|c| {
@@ -134,6 +138,9 @@ pub struct Options {
 
 async fn start_p2p(settings: Option<&P2pGroup>) -> Option<Arc<p2p::P2p>> {
     let settings = settings?;
+    if settings.disabled {
+        return None;
+    }
     // Sessions of the same group share one node (and the desktop resident node).
     match p2p::acquire(settings).await {
         Ok(source) => Some(source),
@@ -149,10 +156,10 @@ pub use p2p::{
     settings as p2p_settings, start_service as start_p2p_service, status as p2p_status, Service,
 };
 
-/// A local manifest's `meta/` pool, offered to the P2P seeder while it is open.
+/// A local manifest's `meta/` pool, optionally offered to the P2P seeder while open.
 struct OfferedPool {
     pool: LocalPool,
-    _offer: Arc<PathBuf>,
+    _offer: Option<Arc<p2p::PoolOffer>>,
 }
 
 impl BlockSource for OfferedPool {
@@ -162,6 +169,14 @@ impl BlockSource for OfferedPool {
         size: usize,
     ) -> source::BoxFuture<'a, Result<Vec<u8>, source::FetchError>> {
         self.pool.fetch(block, size)
+    }
+
+    fn fetch_any<'a>(
+        &'a self,
+        block: &'a str,
+        sizes: &'a [usize],
+    ) -> source::BoxFuture<'a, Result<Vec<u8>, source::FetchError>> {
+        self.pool.fetch_any(block, sizes)
     }
 
     fn name(&self) -> &'static str {
@@ -201,22 +216,15 @@ struct Blocks {
 
 impl Blocks {
     async fn ciphertext(&self, index: usize) -> Result<Vec<u8>> {
-        let entry = &self.manifest.entries[index];
-        let mut errors = Vec::with_capacity(self.sizes.len());
-        for &size in self.sizes.iter() {
-            match self.source.fetch(&entry.hash, size).await {
-                Ok(bytes) => return Ok(bytes),
-                Err(error) => errors.push(error),
-            }
-        }
-        // SM4 tries two sizes; the wrong guess only says "wrong length", so report
-        // the other failure when there is one.
-        let error = errors
-            .iter()
-            .find(|error| !error.is_size_mismatch())
-            .or(errors.last())
-            .expect("at least one ciphertext size");
-        Err(anyhow!("Fetch .Aran block {index}: {error}"))
+        let entry = self
+            .manifest
+            .entries
+            .get(index)
+            .ok_or_else(|| anyhow!("Block index {index} out of range"))?;
+        self.source
+            .fetch_any(&entry.hash, &self.sizes)
+            .await
+            .map_err(|error| anyhow!("Fetch .Aran block {index}: {error}"))
     }
 }
 
@@ -301,8 +309,18 @@ impl Session {
                     .parent()
                     .context(".Aran manifest has no parent directory")?
                     .join("meta");
+                // Only offer local blocks to the P2P seeder when this session explicitly
+                // opted into P2P, and restrict serving to blocks named in this manifest.
+                let offer = if peers.is_some() {
+                    Manifest::parse(&bytes).ok().map(|manifest| {
+                        let hashes = manifest.entries.into_iter().map(|e| e.hash).collect();
+                        p2p::offer_pool(pool.clone(), hashes)
+                    })
+                } else {
+                    None
+                };
                 let local: Arc<dyn BlockSource> = Arc::new(OfferedPool {
-                    _offer: p2p::offer_pool(pool.clone()),
+                    _offer: offer,
                     pool: LocalPool(pool),
                 });
                 let chain = std::iter::once(local).chain(p2p_source).collect();
@@ -500,6 +518,11 @@ impl Session {
 
     /// Full `block_size` plaintext of block `index` (random tail included).
     pub async fn plaintext(&self, index: usize) -> Result<Arc<Vec<u8>>> {
+        ensure!(
+            index < self.blocks.manifest.entries.len(),
+            "Block index {index} out of range ({} blocks)",
+            self.blocks.manifest.entries.len()
+        );
         self.prefetch_after(index);
         let cell = self.memory.lock().unwrap().cell(index);
         let result = cell
@@ -526,25 +549,40 @@ impl Session {
         end: u64,
     ) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
         let manifest = self.blocks.manifest.clone();
+        if start > end || end >= manifest.size {
+            let err = std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Invalid .Aran byte range {start}..={end} for size {}",
+                    manifest.size
+                ),
+            );
+            return futures_util::future::Either::Left(futures_util::stream::once(async move {
+                Err(err)
+            }));
+        }
         let first = manifest.block_of(start);
         let last = manifest.block_of(end);
         let block = manifest.block_size as u64;
-        futures_util::stream::iter(first..=last)
-            .map(move |index| {
-                let session = self.clone();
-                async move { session.plaintext(index).await.map(|p| (index, p)) }
-            })
-            .buffered(STREAM_AHEAD)
-            .map(move |result| {
-                let (index, plaintext) = result.map_err(|error| {
-                    tracing::warn!(error = %format!("{error:#}"), ".Aran stream failed");
-                    std::io::Error::other(format!("{error:#}"))
-                })?;
-                let base = index as u64 * block;
-                let low = start.saturating_sub(base) as usize;
-                let high = ((end + 1).min(base + manifest.block_len(index) as u64) - base) as usize;
-                Ok(Bytes::copy_from_slice(&plaintext[low..high]))
-            })
+        futures_util::future::Either::Right(
+            futures_util::stream::iter(first..=last)
+                .map(move |index| {
+                    let session = self.clone();
+                    async move { session.plaintext(index).await.map(|p| (index, p)) }
+                })
+                .buffered(STREAM_AHEAD)
+                .map(move |result| {
+                    let (index, plaintext) = result.map_err(|error| {
+                        tracing::warn!(error = %format!("{error:#}"), ".Aran stream failed");
+                        std::io::Error::other(format!("{error:#}"))
+                    })?;
+                    let base = index as u64 * block;
+                    let low = start.saturating_sub(base) as usize;
+                    let high =
+                        ((end + 1).min(base + manifest.block_len(index) as u64) - base) as usize;
+                    Ok(Bytes::copy_from_slice(&plaintext[low..high]))
+                }),
+        )
     }
 }
 
@@ -1035,5 +1073,56 @@ mod tests {
             );
         }
         assert_eq!((origin.gets(), origin.heads()), (9, 0));
+    }
+
+    #[test]
+    fn plain_name_preserves_non_aran_and_unicode_basenames() {
+        assert_eq!(plain_name("https://cdn.example/clip.mp4.Aran"), "clip.mp4");
+        assert_eq!(plain_name("/tmp/中文文件"), "media.bin");
+        assert_eq!(plain_name("/tmp/clip.mp4"), "clip.mp4");
+    }
+
+    #[tokio::test]
+    async fn disabled_p2p_group_is_honored_and_invalid_ranges_error_cleanly() {
+        let disabled = P2pGroup {
+            group: "g".into(),
+            discovery: Some("https://p2p.example".into()),
+            peers: vec!["192.0.2.1:7300".into()],
+            disabled: true,
+            ..Default::default()
+        };
+        assert!(start_p2p(Some(&disabled)).await.is_none());
+
+        let block = vec![42u8; 16];
+        let hash = cipher::hash(&block);
+        let manifest = serde_json::json!({
+            "method": "NONE",
+            "block_size": 16,
+            "size": 16,
+            "files": [[hash, 16]]
+        })
+        .to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(meta.join(&hash), &block).unwrap();
+        let manifest_path = dir.path().join("clip.bin");
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let session = Session::open(Origin::Path(manifest_path), Options::default())
+            .await
+            .unwrap();
+        assert!(session.plaintext(1).await.is_err());
+        let bad: Vec<_> = session.clone().stream(10, 5).collect().await;
+        assert_eq!(bad.len(), 1);
+        assert_eq!(
+            bad[0].as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let oob: Vec<_> = session.stream(0, 16).collect().await;
+        assert_eq!(oob.len(), 1);
+        assert_eq!(
+            oob[0].as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }
