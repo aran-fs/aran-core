@@ -1,0 +1,124 @@
+package org.fos.aran
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class FormatTest {
+    private val hash = "A".repeat(40)
+
+    @Test fun pythonCipherVector() {
+        val plaintext = ByteArray(48) { it.toByte() }
+        val expected = hex("042e92ba99e00f77f834ffea2aff555ecb9223fa38fc4c0ab0d31855ec9bc81a5195fdff72194c644e763de52b417bf6")
+        val ciphertext = AranCrypto.encrypt(plaintext, byteArrayOf())
+        assertArrayEquals(expected, ciphertext)
+        assertArrayEquals(plaintext, AranCrypto.decrypt(ciphertext, byteArrayOf()))
+    }
+
+    @Test fun canonicalWrappedKey() {
+        val manifest = AranManifest.parse(wrappedManifest())
+        val key = manifest.resolveKey(AranCredentials(password = "hunter2"))
+        assertArrayEquals("my-block-key".toByteArray(), key)
+    }
+
+    @Test fun wrongAndMissingPasswordFail() {
+        val manifest = AranManifest.parse(wrappedManifest())
+        assertThrows(AranPasswordException::class.java) { manifest.resolveKey(AranCredentials(password = "wrong")) }
+        assertThrows(AranPasswordException::class.java) { manifest.resolveKey(AranCredentials()) }
+    }
+
+    @Test fun explicitEmptyKeyOverridesWrappedKey() {
+        val manifest = AranManifest.parse(wrappedManifest())
+        assertArrayEquals(byteArrayOf(), manifest.resolveKey(AranCredentials(byteArrayOf())))
+    }
+
+    @Test fun defaultsUnknownFieldsAndCaseNormalization() {
+        val manifest = AranManifest.parse("""{"block_list":["${hash.lowercase()},7"],"future":{"value":true}}""")
+        assertEquals(4_194_304, manifest.blockSize)
+        assertEquals("AES", manifest.method)
+        assertEquals(7L, manifest.size)
+        assertEquals(hash, manifest.entries.single().hash)
+        assertArrayEquals("Yes,We_Loving_U.".toByteArray(), manifest.resolveKey(AranCredentials()))
+    }
+
+    @Test fun explicitSizeCanTruncateAvailablePlaintext() {
+        val manifest = AranManifest.parse("""{"block_list":["$hash,16","$hash,3"],"block_size":16,"size":5}""")
+        assertEquals(5L, manifest.size)
+    }
+
+    @Test fun embeddedKeyAndExplicitPrecedence() {
+        val manifest = AranManifest.parse("""{"block_list":["$hash,7"],"key":"embedded"}""")
+        assertArrayEquals("embedded".toByteArray(), manifest.resolveKey(AranCredentials()))
+        assertArrayEquals("explicit".toByteArray(), manifest.resolveKey(AranCredentials("explicit".toByteArray())))
+    }
+
+    @Test fun malformedManifestsAreRejected() {
+        val invalid = listOf(
+            "{}", "[]", "{\"block_list\":[]}",
+            """{"block_list":["../escape,1"]}""",
+            """{"block_list":["$hash,17"],"block_size":16}""",
+            """{"block_list":["$hash,1","$hash,1"],"block_size":16}""",
+            """{"block_list":["$hash,0"]}""",
+            """{"block_list":["$hash,1"],"block_size":17}""",
+            """{"block_list":["$hash,1"],"block_size":67108880}""",
+            """{"block_list":["$hash,1"],"size":2}""",
+            """{"block_list":["$hash,1"],"size":-1}""",
+            """{"block_list":["$hash,1"],"size":9223372036854775808}""",
+            """{"block_list":["$hash,1"],"size":"1"}""",
+            """{"block_list":["$hash,1"],"method":"NONE"}""",
+            """{"block_list":["$hash,1"],"key":null}""",
+            wrappedManifest().replace("200000", "2000001"),
+            wrappedManifest().replace("200000", "0"),
+            wrappedManifest().replace("\"key_wrap\"", "\"key\":\"x\",\"key_wrap\"")
+        )
+        for (json in invalid) assertThrows(json, AranFormatException::class.java) { AranManifest.parse(json) }
+    }
+
+    @Test fun deeplyNestedUnknownFieldIsBounded() {
+        val nested = "[".repeat(1000) + "0" + "]".repeat(1000)
+        assertThrows(AranFormatException::class.java) {
+            AranManifest.parse("""{"block_list":["$hash,1"],"unknown":$nested}""")
+        }
+    }
+
+    @Test fun entryCollectionCannotBeMutated() {
+        val manifest = AranManifest.parse("""{"block_list":["$hash,1"]}""")
+        assertThrows(UnsupportedOperationException::class.java) {
+            (manifest.entries as MutableList<AranBlockEntry>).clear()
+        }
+    }
+
+    @Test fun explicitZeroSizeIsNotTreatedAsAbsent() {
+        val manifest = AranManifest.parse("""{"block_list":["$hash,1"],"size":0}""")
+        assertEquals(0L, manifest.size)
+        val reader = AranReader(manifest, BlockSource { _, _ -> fail("No block should be fetched"); byteArrayOf() })
+        assertArrayEquals(byteArrayOf(), reader.readRange(0, 16))
+        assertEquals(0L, reader.copyTo(java.io.ByteArrayOutputStream()))
+    }
+
+    @Test fun floatingExponentAndNullNumbersRejected() {
+        for (number in listOf("1.0", "1e0", "null", "true", "-0.0")) {
+            assertThrows(AranFormatException::class.java) {
+                AranManifest.parse("""{"block_list":["$hash,1"],"size":$number}""")
+            }
+        }
+    }
+
+    @Test fun manifestBytesAndTokenCountsAreBounded() {
+        assertThrows(AranFormatException::class.java) { AranManifest.parse(" ".repeat(AranLimits.MAX_MANIFEST_BYTES + 1)) }
+        val values = "0,".repeat(450_001) + "0"
+        assertThrows(AranFormatException::class.java) { AranManifest.parse("""{"block_list":["$hash,1"],"unknown":[$values]}""") }
+    }
+
+    @Test fun keyDerivationRepeatsAndTruncatesBytes() {
+        val data = ByteArray(32) { it.toByte() }
+        assertArrayEquals(AranCrypto.encrypt(data, "abc".toByteArray()),
+            AranCrypto.encrypt(data, ByteArray(32) { "abc"[it % 3].code.toByte() }))
+        assertArrayEquals(AranCrypto.encrypt(data, ByteArray(32) { it.toByte() }),
+            AranCrypto.encrypt(data, ByteArray(80) { it.toByte() }))
+    }
+
+    companion object {
+        fun hex(value: String): ByteArray = value.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        fun wrappedManifest(): String = """{"block_list":["${"A".repeat(40)},16"],"block_size":16,"key_wrap":{"kdf":"pbkdf2-sha256","cipher":"aes-256-gcm","iter":200000,"salt":"AAECAwQFBgcICQoLDA0ODw==","nonce":"EBESExQVFhcYGRob","wrapped":"UJbg5Yu45beUpMYenIbw5o7J7mGIQskfQ02p+w=="}}"""
+    }
+}

@@ -1,8 +1,8 @@
 # aran-core
 
-Core Go library for the **Aran** encrypted block-storage ecosystem (`.Aran` manifests, streaming encryption/decryption, two-tier block LRU cache, P2P UDP block swarm, and shared protocol types).
+Core libraries for the **Aran** encrypted block-storage ecosystem (`.Aran` manifests, streaming encryption/decryption, two-tier block LRU cache, P2P UDP block swarm, and shared protocol types) — including Go packages and the native Android/Kotlin SDK.
 
-## Packages
+## Go Packages
 
 - **`github.com/aran-fs/aran-core/aran`**
   - `.Aran` manifest parser & serializer (`ParseManifest`, `(*Manifest).Marshal`)
@@ -15,13 +15,13 @@ Core Go library for the **Aran** encrypted block-storage ecosystem (`.Aran` mani
 - **`github.com/aran-fs/aran-core/protocol`**
   - Shared `ClientConfig`, `Tenant`, block-source constants, `.Aran` path normalization helpers, and human-readable byte-size parsing
 
-## Installation
+### Go Installation
 
 ```bash
 go get github.com/aran-fs/aran-core
 ```
 
-## Example: Decrypt & Download from `cdn.ivjn.us`
+### Example: Decrypt & Download from `cdn.ivjn.us`
 
 See [`examples/cdn-download/main.go`](examples/cdn-download/main.go):
 
@@ -29,10 +29,45 @@ See [`examples/cdn-download/main.go`](examples/cdn-download/main.go):
 go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.us -out ./demo.mp4
 ```
 
+## Android SDK (`android-sdk/`)
+
+Native Kotlin/Android library (`org.fos.aran:aran`) for reading and writing `.Aran` encrypted files with local block pools, mirrored HTTP reads, and UDP P2P block swarming. See [`android-sdk/README.md`](android-sdk/README.md) for full API docs.
+
+### Gradle Installation
+
+Add the repository hosted on the `maven` branch of this repo in `settings.gradle` / `settings.gradle.kts`:
+
+```groovy
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven {
+            url 'https://raw.githubusercontent.com/aran-fs/aran-core/maven'
+            content {
+                includeGroup 'org.fos.aran'
+            }
+        }
+    }
+}
+```
+
+Then depend on the AAR in your module `build.gradle`:
+
+```groovy
+dependencies {
+    implementation 'org.fos.aran:aran:0.1.3'
+}
+```
+
 ## Testing
 
 ```bash
+# Go packages
 go test -v ./...
+
+# Android SDK
+cd android-sdk && ./gradlew :aran:testDebugUnitTest :aran:lintDebug :aran:assembleRelease
 ```
 
 ## License

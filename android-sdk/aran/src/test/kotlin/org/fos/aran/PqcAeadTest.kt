@@ -1,0 +1,124 @@
+package org.fos.aran
+
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class PqcAeadTest {
+    @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun aesGcmDetCanonicalVectorMatchesPythonAndDeduplicates() {
+        val plaintext = ByteArray(32) { it.toByte() }
+        val key = "my-block-key".toByteArray(Charsets.UTF_8)
+        val expectedHex = "ccf48d05eefdf95d7ca21db0f3e2f0f91d8bae71d02cb2076ae4e82bc795ded23eaceaef6f187dad8d5463c7b5943aeeacbdb66f25de554eed2a664a"
+        val expectedHash = "142905AC238FFD7141ABEFB36138997BE6A44874"
+
+        val enc = AranCipher(AranMethod.AES_GCM_DET, key, true)
+        val ct1 = enc.encrypt(plaintext)
+        val ct2 = enc.encrypt(plaintext)
+        assertArrayEquals(ct1, ct2)
+        assertArrayEquals(FormatTest.hex(expectedHex), ct1)
+        assertEquals(expectedHash, AranCrypto.hash(ct1))
+        assertArrayEquals(plaintext, AranCipher(AranMethod.AES_GCM_DET, key, false).decrypt(ct1, 32))
+    }
+
+    @Test fun aesGcmRandomizedAndRejectsTamperWrongKeyAndCrossMode() {
+        val plaintext = ByteArray(45) { (it * 7).toByte() }
+        val key = "secret-block-key-32-bytes-long!!".toByteArray()
+
+        val enc = AranCipher(AranMethod.AES_GCM, key, true)
+        val ct1 = enc.encrypt(plaintext)
+        val ct2 = enc.encrypt(plaintext)
+        assertEquals(45 + 28, ct1.size)
+        assertFalse(ct1.contentEquals(ct2))
+
+        val dec = AranCipher(AranMethod.AES_GCM, key, false)
+        assertArrayEquals(plaintext, dec.decrypt(ct1, 45))
+        assertArrayEquals(plaintext, dec.decrypt(ct2, 45))
+
+        // Cross-mode must fail due to HKDF domain separation.
+        assertThrows(AranFormatException::class.java) {
+            AranCipher(AranMethod.AES_GCM_DET, key, false).decrypt(ct1, 45)
+        }
+        // Wrong key fails authentication.
+        assertThrows(AranFormatException::class.java) {
+            AranCipher(AranMethod.AES_GCM, "wrong-key".toByteArray(), false).decrypt(ct1, 45)
+        }
+        // Tampered nonce / ciphertext / tag fails authentication.
+        for (idx in listOf(0, 12, ct1.lastIndex)) {
+            val bad = ct1.copyOf()
+            bad[idx] = (bad[idx].toInt() xor 1).toByte()
+            assertThrows(AranFormatException::class.java) { dec.decrypt(bad, 45) }
+        }
+    }
+
+    @Test fun defaultReadPolicyAllowsAesGcmAndAesGcmDet() {
+        for (method in listOf(AranMethod.AES_GCM, AranMethod.AES_GCM_DET)) {
+            val store = LocalBlockStore(temporary.newFolder())
+            val file = temporary.newFile()
+            val data = ByteArray(113) { it.toByte() }
+            val key = "high-entropy-test-key".toByteArray()
+            AranWriter(store, AranCredentials(key), AranEncodingOptions(method, 37)).write(data.inputStream(), file)
+            // Default AranReadOptions() must accept AES-GCM and AES-GCM-DET without opt-in.
+            val reader = AranReader.openLocal(file, store, AranCredentials(key))
+            assertEquals(method.wireName, reader.manifest.method)
+            assertArrayEquals(data, reader.readRange(0, data.size))
+            assertArrayEquals(data.copyOfRange(20, 95), reader.readRange(20, 75))
+        }
+    }
+
+    @Test fun mlKemSeedDerivationMatchesFips203CanonicalSha256() {
+        val seed = ByteArray(64) { it.toByte() }
+        val expected = mapOf(
+            AranMlKemAlgorithm.ML_KEM_768 to "0b7934c83125c788995e2ba6bd761e33046b3e40571be53e023309a29f398cc9",
+            AranMlKemAlgorithm.ML_KEM_1024 to "c7b8fa0aa471d5ae18922d6ccad5b31e1d84f92ae723abfd13747018740a8530"
+        )
+        for ((alg, wantHex) in expected) {
+            val kp = AranMlKem.keyPairFromSeed(seed, alg)
+            val gotHex = AranCrypto.sha256(kp.encapsulationKey()).joinToString("") { "%02x".format(it) }
+            assertEquals(alg.wireName, wantHex, gotHex)
+        }
+    }
+
+    @Test fun mlKemKeyWrapEndToEndFor768And1024() {
+        for (alg in AranMlKemAlgorithm.entries) {
+            val kp = AranMlKem.generateKeyPair(alg)
+            val wrongKp = AranMlKem.generateKeyPair(alg)
+            val store = LocalBlockStore(temporary.newFolder())
+            val file = temporary.newFile()
+            val payload = ByteArray(150) { (it * 13).toByte() }
+            val blockKey = AranCrypto.randomBytes(32)
+
+            val writeCreds = AranCredentials.forMlKemWrap(
+                kemPublicKey = kp.encapsulationKey(),
+                key = blockKey,
+                algorithm = alg
+            )
+            val manifest = AranWriter(
+                store,
+                writeCreds,
+                AranEncodingOptions(AranMethod.AES_GCM, 64, KeyEmbedding.WRAPPED)
+            ).write(payload.inputStream(), file)
+
+            assertTrue(manifest.toJson().contains("\"kem\":\"${alg.wireName}\""))
+            assertFalse(manifest.toJson().contains("\"key\":"))
+
+            // Open via typed kemPrivateKey factory.
+            val r1 = AranReader.openLocal(file, store, AranCredentials.forMlKemUnwrap(kp.decapsulationSeed()))
+            assertArrayEquals(payload, r1.readRange(0, payload.size))
+
+            // Open via Base64 seed passed through password channel.
+            val r2 = AranReader.openLocal(file, store, AranCredentials(password = kp.decapsulationSeedBase64()))
+            assertArrayEquals(payload, r2.readRange(0, payload.size))
+
+            // Missing or wrong key must fail with AranPasswordException.
+            assertThrows(AranPasswordException::class.java) {
+                AranReader.openLocal(file, store, AranCredentials())
+            }
+            assertThrows(AranPasswordException::class.java) {
+                AranReader.openLocal(file, store, AranCredentials.forMlKemUnwrap(wrongKp.decapsulationSeed()))
+            }
+        }
+    }
+}

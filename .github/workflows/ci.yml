@@ -15,3 +15,21 @@ jobs:
           go-version-file: go.mod
       - run: go test -race -v ./...
       - run: go vet ./...
+
+  android-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK 36 & Build Tools 35.0.0
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+      - name: Test, lint and assemble Android SDK
+        working-directory: android-sdk
+        run: |
+          chmod +x gradlew
+          ./gradlew :aran:testDebugUnitTest :aran:lintDebug :aran:assembleRelease
