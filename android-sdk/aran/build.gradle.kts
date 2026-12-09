@@ -44,7 +44,7 @@ publishing {
         register<MavenPublication>("release") {
             groupId = "org.fos.aran"
             artifactId = "aran"
-            version = (findProperty("aranVersion") as String?) ?: "0.1.3"
+            version = (findProperty("aranVersion") as String?) ?: "0.2.0"
             afterEvaluate {
                 from(components["release"])
             }

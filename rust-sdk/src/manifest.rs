@@ -175,9 +175,10 @@ impl Manifest {
                     shown(size)
                 )
             })?;
+            let min_data_size = if records.len() == 1 { 0 } else { 1 };
             ensure!(
-                (1..=block_size).contains(&data_size),
-                "Invalid .Aran data_size {data_size} in block record {index}: must be 1..={block_size}"
+                (min_data_size..=block_size).contains(&data_size),
+                "Invalid .Aran data_size {data_size} in block record {index}: must be {min_data_size}..={block_size}"
             );
             ensure!(
                 index + 1 == records.len() || data_size == block_size,
@@ -333,7 +334,8 @@ mod tests {
             r#"{"block_list":[]}"#.to_string(),
             format!(r#"{{"block_list":["{H1},8","{H2},16"],"block_size":16}}"#),
             format!(r#"{{"block_list":["{H1},17"],"block_size":16}}"#),
-            format!(r#"{{"block_list":["{H1},0"],"block_size":16}}"#),
+            format!(r#"{{"block_list":["{H1},16","{H2},0"],"block_size":16}}"#),
+            format!(r#"{{"block_list":["{H1},0","{H2},16"],"block_size":16}}"#),
             format!(r#"{{"block_list":["{H1},16"],"block_size":17}}"#),
             format!(r#"{{"block_list":["{H1},16"],"block_size":16,"size":17}}"#),
             format!(r#"{{"block_list":["{H1},16"],"block_size":16,"method":"aes"}}"#),
@@ -344,6 +346,16 @@ mod tests {
         ] {
             assert!(Manifest::parse(json.as_bytes()).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn accepts_single_zero_byte_sentinel_manifest() {
+        let json = format!(r#"{{"block_list":["{H1},0"],"block_size":16,"method":"AES-GCM","size":0}}"#);
+        let manifest = Manifest::parse(json.as_bytes()).unwrap();
+        assert_eq!(manifest.size, 0);
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].data_size, 0);
+        assert_eq!(manifest.block_len(0), 0);
     }
 
     #[test]

@@ -104,3 +104,41 @@ async fn local_session_opens_aes_gcm_det_with_mlkem_key_wrap() {
     }
     assert_eq!(got, payload);
 }
+
+#[test]
+fn shared_canonical_vectors_fixture_matches_rust() {
+    use base64::Engine as _;
+    let raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("docs")
+            .join("canonical-vectors.json"),
+    )
+    .expect("read docs/canonical-vectors.json");
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+    // 1. AES-GCM-DET
+    let det = &v["aes_gcm_det"];
+    let pt: Vec<u8> = (0u8..32).collect();
+    let c = Cipher::new(Method::AesGcmDet, det["key"].as_str().unwrap().as_bytes()).unwrap();
+    let ct = c.encrypt(&pt, det["block_size"].as_u64().unwrap() as usize).unwrap();
+    let ct_hex: String = ct.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(ct_hex, det["ciphertext_hex"].as_str().unwrap());
+    assert_eq!(block_hash(&ct), det["sha1"].as_str().unwrap());
+
+    // 2. Password key_wrap
+    let pw_kw: aran_core::KeyWrap = serde_json::from_value(v["password_key_wrap"]["key_wrap"].clone()).unwrap();
+    let pw_out = aran_core::unwrap_key(&pw_kw, v["password_key_wrap"]["password"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(pw_out, v["password_key_wrap"]["key"].as_str().unwrap().as_bytes());
+
+    // 3. ML-KEM-768 and ML-KEM-1024 key_wrap
+    for kem in ["ml-kem-768", "ml-kem-1024"] {
+        let entry = &v["mlkem_key_wrap"][kem];
+        let seed = base64::engine::general_purpose::STANDARD
+            .decode(entry["seed_b64"].as_str().unwrap())
+            .unwrap();
+        let kw: aran_core::KeyWrap = serde_json::from_value(entry["key_wrap"].clone()).unwrap();
+        let got = aran_core::unwrap_key(&kw, &seed).unwrap();
+        assert_eq!(got, entry["key"].as_str().unwrap().as_bytes(), "{kem}");
+    }
+}

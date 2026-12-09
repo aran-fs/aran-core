@@ -18,7 +18,7 @@ Core multi-language SDKs for the **Aran** (`.Aran`) encrypted block-storage ecos
 | Password `key_wrap` (`PBKDF2-SHA256 + AES-256-GCM`) | ✅ R/W | ✅ R/W | ✅ R/W | ✅ R/W | ✅ R/W |
 | Post-Quantum `ML-KEM-768` / `ML-KEM-1024` `key_wrap` (FIPS 203) | ✅ R/W | ✅ R/W | ✅ R/W | ✅ R/W | ✅ R/W |
 | Block encryption & `.Aran` manifest creation | ✅ | ✅ | ✅ | ✅ | ✅ |
-| UDP P2P block swarm | ✅ Fetch + Seed | ✅ Fetch + Seed | ✅ Fetch | ✅ Fetch + Seed | — |
+| UDP P2P block swarm | ✅ Fetch + Seed | ✅ Fetch + Seed | ✅ Fetch + Seed | ✅ Fetch + Seed | — |
 
 All five SDKs are verified byte-for-byte against the shared cross-language test fixture in [`docs/canonical-vectors.json`](docs/canonical-vectors.json) and the normative specification in [`docs/ARAN-FORMAT.md`](docs/ARAN-FORMAT.md).
 
@@ -41,7 +41,7 @@ Async Rust crate (`aran-core`) supporting all 7 `.Aran` cipher methods (`AES-GCM
 
 ```toml
 [dependencies]
-aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.1.4" }
+aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.2.0" }
 ```
 
 ## 3. Android SDK (`android-sdk/`)
@@ -50,7 +50,7 @@ Native Kotlin/Android library (`org.fos.aran:aran`) for reading and writing `.Ar
 
 ```groovy
 dependencies {
-    implementation 'org.fos.aran:aran:0.1.3'
+    implementation 'org.fos.aran:aran:0.2.0'
 }
 ```
 
