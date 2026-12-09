@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // BlockUploader uploads encrypted ciphertext blocks to a backing BlockServer / pool.
@@ -69,6 +70,9 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 	key := opts.Key
 	if len(key) == 0 {
 		if len(opts.WrapPassword) > 0 || len(opts.WrapKEMPublicKey) > 0 {
+			if method == "RSA" {
+				return nil, nil, errors.New("explicit RSA private key is required when wrapping RSA manifests")
+			}
 			rnd := make([]byte, 32)
 			if _, err := rand.Read(rnd); err != nil {
 				return nil, nil, fmt.Errorf("generate random key: %w", err)
@@ -157,6 +161,9 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 		// ARAN-FORMAT.md §6: empty block_list is invalid for readers;
 		// for 0-byte files created via WebDAV, store a single 0-dataSize padded block so WebDAV touch/create works cleanly.
 		zeroPad := make([]byte, 1)
+		if _, err := rand.Read(zeroPad); err != nil {
+			return nil, nil, fmt.Errorf("generate zero-byte sentinel: %w", err)
+		}
 		ct, hash, err := EncryptBlock(zeroPad, method, key, blockSize)
 		if err != nil {
 			return nil, nil, err
@@ -200,6 +207,9 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 		}
 		m.KeyWrap = kw
 	} else if opts.EmbedPlainKey {
+		if !utf8.Valid(key) {
+			return nil, nil, errors.New("EmbedPlainKey requires a valid UTF-8 key")
+		}
 		m.Key = string(key)
 	}
 
