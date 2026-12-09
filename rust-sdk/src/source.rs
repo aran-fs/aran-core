@@ -102,10 +102,13 @@ pub fn verify(bytes: Vec<u8>, block: &str, size: usize) -> Result<Vec<u8>, Fetch
 
 pub fn verify_any(bytes: Vec<u8>, block: &str, sizes: &[usize]) -> Result<Vec<u8>, FetchError> {
     if !sizes.contains(&bytes.len()) {
+        let expected = match sizes {
+            [only] => only.to_string(),
+            many => format!("{many:?}"),
+        };
         return Err(FetchError::SizeMismatch(format!(
-            "Block {block} is {} bytes, expected {:?}",
+            "Block {block} is {} bytes, expected {expected}",
             bytes.len(),
-            sizes
         )));
     }
     let actual = hash(&bytes);
