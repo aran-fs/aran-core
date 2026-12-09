@@ -1,0 +1,53 @@
+package protocol
+
+import (
+	"testing"
+
+	"github.com/google/uuid"
+)
+
+func TestPathAndSlugHelpers(t *testing.T) {
+	norm, err := NormalizePath(`\movies\demo.mp4`)
+	if err != nil || norm != "/movies/demo.mp4" {
+		t.Fatalf("NormalizePath unexpected: %q, err=%v", norm, err)
+	}
+	if _, err := NormalizePath("/a/../secret"); err == nil {
+		t.Fatal("expected traversal path to be rejected")
+	}
+	parent, base := SplitPath(norm)
+	if parent != "/movies" || base != "demo.mp4" {
+		t.Fatalf("SplitPath unexpected: parent=%q base=%q", parent, base)
+	}
+	if stripped, ok := StripAranSuffix("demo.mp4.Aran"); !ok || stripped != "demo.mp4" {
+		t.Fatalf("StripAranSuffix unexpected: %q ok=%v", stripped, ok)
+	}
+	if !HasAranSuffix("a.ARAN") || HasAranSuffix(".aran") {
+		t.Fatal("HasAranSuffix mismatch")
+	}
+	if got := SanitizeSlug(" My.Vault_01 "); got != "my-vault_01" {
+		t.Fatalf("SanitizeSlug unexpected: %q", got)
+	}
+}
+
+func TestParseByteSizeAndDefaults(t *testing.T) {
+	cases := map[string]int64{
+		"0":      0,
+		"1024":   1024,
+		"128MB":  128_000_000,
+		"4GiB":   4 << 30,
+		"512KiB": 512 << 10,
+	}
+	for in, want := range cases {
+		got, err := ParseByteSize(in)
+		if err != nil || got != want {
+			t.Fatalf("ParseByteSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	if _, err := ParseByteSize("-5MB"); err == nil {
+		t.Fatal("expected negative size to fail")
+	}
+	cfg := DefaultClientConfig(uuid.Nil)
+	if cfg.WebDAVListen == "" || cfg.CacheMemBytes == "" || cfg.CacheDiskBytes == "" {
+		t.Fatalf("DefaultClientConfig missing defaults: %+v", cfg)
+	}
+}

@@ -1,0 +1,7 @@
+*.test
+*.out
+coverage.html
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
