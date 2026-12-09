@@ -1,8 +1,16 @@
-# aran-core
+<div align="center">
+
+<a href="https://aran.ivjn.us">
+  <img src="docs/banner.svg" alt="aran-core — Multi-Language Encrypted Block-Storage SDKs" width="640" />
+</a>
+
+<br />
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/aran-fs/aran-core.svg)](https://pkg.go.dev/github.com/aran-fs/aran-core)
 [![CI](https://github.com/aran-fs/aran-core/actions/workflows/ci.yml/badge.svg)](https://github.com/aran-fs/aran-core/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+</div>
 
 > **Official Website:** [https://aran.ivjn.us](https://aran.ivjn.us) · **Cross-Platform CLI:** [aran-fs/aran-cli](https://github.com/aran-fs/aran-cli) (`npx aran-cli`) · **Format Spec:** [docs/ARAN-FORMAT.md](docs/ARAN-FORMAT.md)
 
