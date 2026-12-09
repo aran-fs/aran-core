@@ -4,7 +4,9 @@
 //! Agent (`AranMedia.java`) so both platforms play the same files the same way.
 mod cache;
 mod cipher;
+pub mod keywrap;
 mod manifest;
+pub mod mlkem;
 mod p2p;
 mod source;
 mod types;
@@ -19,7 +21,10 @@ use std::{
 };
 
 pub use cache::set_cache_dir;
+pub use cipher::{hash as block_hash, Cipher};
+pub use keywrap::{unwrap_key, wrap_key, wrap_key_mlkem, KeyWrap};
 pub use manifest::{Entry, Manifest, Method};
+pub use mlkem::{generate_keypair as generate_mlkem_keypair, MlKemAlgorithm};
 pub use types::{
     set_http_client_builder, HttpClientBuilderFn, P2pActionResult, P2pCacheCleared, P2pGroup,
     P2pPeerStat, P2pSettings, P2pSettingsPatch, P2pStatus, DEFAULT_P2P_DISCOVERY,
@@ -134,6 +139,25 @@ pub struct Options {
     /// Read blocks from a P2P group before HTTP; failing to start
     /// it only logs, the session falls back to local and HTTP sources.
     pub p2p: Option<P2pGroup>,
+}
+
+/// Optional decryption credentials for manifests with custom keys or `key_wrap`
+/// (password or 64-byte FIPS 203 ML-KEM decapsulation seed). Redacted in `Debug`.
+#[derive(Clone, Default)]
+pub struct Credentials {
+    /// Explicit block key overriding manifest key / `key_wrap` / default key (§2.5).
+    pub key: Option<Vec<u8>>,
+    /// Password or 64-byte FIPS 203 ML-KEM decapsulation seed (raw or Base64) for `key_wrap`.
+    pub secret: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("key", &self.key.as_ref().map(|_| "<redacted>"))
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 async fn start_p2p(settings: Option<&P2pGroup>) -> Option<Arc<p2p::P2p>> {
@@ -256,6 +280,14 @@ impl Drop for Session {
 
 impl Session {
     pub async fn open(origin: Origin, options: Options) -> Result<Arc<Self>> {
+        Self::open_with_credentials(origin, options, Credentials::default()).await
+    }
+
+    pub async fn open_with_credentials(
+        origin: Origin,
+        options: Options,
+        credentials: Credentials,
+    ) -> Result<Arc<Self>> {
         let peers = start_p2p(options.p2p.as_ref()).await;
         let p2p_source = peers.clone().map(|p| p as Arc<dyn BlockSource>);
         let (bytes, name, source, http, disk) = match origin {
@@ -330,19 +362,21 @@ impl Session {
                 (bytes, name, source, None, None)
             }
         };
-        Self::assemble(
+        Self::assemble_with_credentials(
             &bytes,
             name,
             source,
             http,
             disk,
             options,
+            credentials,
             Speculation::shared(),
             peers,
         )
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn assemble(
         bytes: &[u8],
@@ -354,11 +388,41 @@ impl Session {
         speculation: Speculation,
         p2p: Option<Arc<p2p::P2p>>,
     ) -> Result<Arc<Self>> {
+        Self::assemble_with_credentials(
+            bytes,
+            name,
+            source,
+            http,
+            disk,
+            options,
+            Credentials::default(),
+            speculation,
+            p2p,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn assemble_with_credentials(
+        bytes: &[u8],
+        name: String,
+        source: Arc<dyn BlockSource>,
+        http: Option<Arc<HttpMirrors>>,
+        disk: Option<Arc<cache::DiskCache>>,
+        options: Options,
+        credentials: Credentials,
+        speculation: Speculation,
+        p2p: Option<Arc<p2p::P2p>>,
+    ) -> Result<Arc<Self>> {
         let manifest = Manifest::parse(bytes)?;
-        let key = manifest.block_key()?;
         let method = manifest.method;
-        let cipher =
-            tokio::task::spawn_blocking(move || cipher::Cipher::new(method, &key)).await??;
+        // Resolve key_wrap (PBKDF2-200k / ML-KEM decapsulation) and init cipher off the async runtime.
+        let (manifest, cipher) = tokio::task::spawn_blocking(move || -> Result<(Manifest, cipher::Cipher)> {
+            let key = manifest.resolve_key(credentials.key.as_deref(), credentials.secret.as_deref())?;
+            let cipher = cipher::Cipher::new(method, &key)?;
+            Ok((manifest, cipher))
+        })
+        .await??;
         let sizes = cipher.ciphertext_sizes(manifest.block_size);
         ensure!(
             !sizes.is_empty(),

@@ -1,0 +1,47 @@
+{
+  "name": "@aran-fs/core",
+  "version": "0.2.0",
+  "description": "Zero-dependency JavaScript/TypeScript SDK for the Aran (.Aran) encrypted block-storage format (AES-GCM, AES-GCM-DET, AES-CBC, PBKDF2 & FIPS 203 ML-KEM key_wrap).",
+  "license": "MIT",
+  "main": "./index.cjs",
+  "module": "./browser.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "browser": "./browser.mjs",
+      "node": {
+        "import": "./index.mjs",
+        "require": "./index.cjs"
+      },
+      "import": "./browser.mjs",
+      "require": "./index.cjs"
+    },
+    "./aes": {
+      "types": "./aes.d.ts",
+      "default": "./aes.js"
+    }
+  },
+  "files": [
+    "aes.js",
+    "aes.d.ts",
+    "aran-core.js",
+    "browser.mjs",
+    "index.cjs",
+    "index.mjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node test/aes.test.mjs && node test/keywrap.test.mjs && node test/normalize.test.mjs && node test/encrypt.test.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aran-fs/aran-core.git",
+    "directory": "js-sdk"
+  },
+  "homepage": "https://aran.ivjn.us"
+}

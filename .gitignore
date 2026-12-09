@@ -7,3 +7,10 @@ Thumbs.db
 .vscode/
 rust-sdk/target/
 rust-sdk/Cargo.lock
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+python-sdk/dist/
+python-sdk/build/
+js-sdk/node_modules/

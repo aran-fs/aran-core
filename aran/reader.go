@@ -161,10 +161,14 @@ func (r *Reader) ReadAt(p []byte, offset int64) (int, error) {
 		if segStart < 0 {
 			segStart = 0
 		}
-		limit := int64(len(plain))
-		if int64(entry.DataSize) < limit {
-			limit = int64(entry.DataSize)
+		if int64(entry.DataSize) > int64(len(plain)) {
+			err := fmt.Errorf("block %d (%s): decrypted frame length %d smaller than data_size %d", i, entry.Hash, len(plain), entry.DataSize)
+			if written > 0 {
+				return written, err
+			}
+			return 0, err
 		}
+		limit := int64(entry.DataSize)
 		if segStart >= limit {
 			continue
 		}
@@ -240,7 +244,9 @@ func (r *Reader) getDecryptedBlock(ctx context.Context, _ int, entry BlockEntry)
 		if BlockHash(ciphertext) != hash {
 			err = fmt.Errorf("%s: %w", hash, ErrBlockIntegrity)
 		} else {
-			plain, err = DecryptBlock(ciphertext, r.manifest.Method, r.key, entry.DataSize)
+			// Cache the full decrypted block frame (fileBlockSize=0) so deduplicated manifests
+			// reusing the same ciphertext hash with different data_size values never read a truncated cache entry.
+			plain, err = DecryptBlockWithBlockSize(ciphertext, r.manifest.Method, r.key, r.manifest.BlockSize, 0)
 		}
 	}
 

@@ -1,4 +1,5 @@
 //! `.Aran` manifest parsing (Metafile ARAN-FORMAT.md §2), with the Android SDK's limits.
+use crate::keywrap::{self, KeyWrap};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::Value;
 
@@ -13,6 +14,8 @@ pub const DEFAULT_KEY: &[u8; 16] = b"Yes,We_Loving_U.";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Aes,
+    AesGcm,
+    AesGcmDet,
     Blowfish,
     Sm4,
     Rsa,
@@ -24,6 +27,8 @@ impl Method {
         // Method names are matched exactly, like the reference readers.
         Ok(match name {
             "AES" => Self::Aes,
+            "AES-GCM" => Self::AesGcm,
+            "AES-GCM-DET" => Self::AesGcmDet,
             "BLOWFISH" => Self::Blowfish,
             "SM4" => Self::Sm4,
             "RSA" => Self::Rsa,
@@ -32,11 +37,23 @@ impl Method {
         })
     }
 
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aes => "AES",
+            Self::AesGcm => "AES-GCM",
+            Self::AesGcmDet => "AES-GCM-DET",
+            Self::Blowfish => "BLOWFISH",
+            Self::Sm4 => "SM4",
+            Self::Rsa => "RSA",
+            Self::None => "NONE",
+        }
+    }
+
     fn alignment(self) -> usize {
         match self {
             Self::Aes => 16,
             Self::Blowfish => 8,
-            Self::Sm4 | Self::Rsa | Self::None => 1,
+            Self::AesGcm | Self::AesGcmDet | Self::Sm4 | Self::Rsa | Self::None => 1,
         }
     }
 }
@@ -56,8 +73,8 @@ pub struct Manifest {
     /// Plaintext length; may be shorter than the sum of `data_size`.
     pub size: u64,
     pub method: Method,
-    key: Option<Vec<u8>>,
-    key_wrapped: bool,
+    pub key: Option<Vec<u8>>,
+    pub key_wrap: Option<KeyWrap>,
 }
 
 /// Manifest text quoted for an error message, cut to a readable length.
@@ -194,9 +211,13 @@ impl Manifest {
             }
             Some(_) => bail!("Invalid .Aran key: expected a string"),
         };
-        let key_wrapped = match root.get("key_wrap") {
-            None => false,
-            Some(Value::Object(_)) => true,
+        let key_wrap = match root.get("key_wrap") {
+            None => None,
+            Some(v @ Value::Object(_)) => {
+                let kw: KeyWrap = serde_json::from_value(v.clone())
+                    .map_err(|e| anyhow!("Invalid .Aran key_wrap: {e}"))?;
+                Some(kw)
+            }
             Some(_) => bail!("Invalid .Aran key_wrap: expected an object"),
         };
         Ok(Self {
@@ -205,21 +226,66 @@ impl Manifest {
             size,
             method,
             key,
-            key_wrapped,
+            key_wrap,
         })
     }
 
-    /// Effective block key (§2.5): embedded key, else the default key. There is no
-    /// password channel, so a password-wrapped key cannot be opened.
-    pub fn block_key(&self) -> Result<Vec<u8>> {
+    /// Resolves the effective block key per ARAN-FORMAT.md §2.5 precedence:
+    /// explicit key > manifest.key > manifest.key_wrap (unwrapped with secret) > default key.
+    pub fn resolve_key(
+        &self,
+        explicit_key: Option<&[u8]>,
+        secret: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        if let Some(k) = explicit_key.filter(|k| !k.is_empty()) {
+            return Ok(k.to_vec());
+        }
         if let Some(key) = &self.key {
             return Ok(key.clone());
         }
-        ensure!(
-            !self.key_wrapped,
-            "This .Aran file needs a password (key_wrap), which is not supported"
-        );
+        if let Some(kw) = &self.key_wrap {
+            let sec = secret.filter(|s| !s.is_empty()).ok_or_else(|| {
+                if let Some(kem) = kw.kem.as_deref().filter(|s| !s.is_empty()) {
+                    anyhow!("This .Aran file needs an ML-KEM ({kem}) decapsulation seed (password/key_wrap)")
+                } else {
+                    anyhow!("This .Aran file needs a password (key_wrap)")
+                }
+            })?;
+            return keywrap::unwrap_key(kw, sec);
+        }
         Ok(DEFAULT_KEY.to_vec())
+    }
+
+    /// Effective block key (§2.5) without an external key/password.
+    pub fn block_key(&self) -> Result<Vec<u8>> {
+        self.resolve_key(None, None)
+    }
+
+    /// Serializes this manifest to canonical `.Aran` JSON bytes.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        ensure!(!self.entries.is_empty(), "Cannot serialize empty .Aran block_list");
+        ensure!(
+            !(self.key.is_some() && self.key_wrap.is_some()),
+            ".Aran key and key_wrap are mutually exclusive"
+        );
+        let block_list: Vec<String> = self
+            .entries
+            .iter()
+            .map(|e| Ok(format!("{},{}", normalized_hash(&e.hash)?, e.data_size)))
+            .collect::<Result<_>>()?;
+        let mut obj = serde_json::Map::new();
+        obj.insert("block_list".into(), Value::Array(block_list.into_iter().map(Value::String).collect()));
+        obj.insert("block_size".into(), Value::from(self.block_size as u64));
+        obj.insert("method".into(), Value::String(self.method.as_str().into()));
+        obj.insert("size".into(), Value::from(self.size));
+        if let Some(k) = &self.key {
+            let s = std::str::from_utf8(k).context("Embedded manifest key must be UTF-8")?;
+            obj.insert("key".into(), Value::String(s.to_owned()));
+        }
+        if let Some(kw) = &self.key_wrap {
+            obj.insert("key_wrap".into(), serde_json::to_value(kw)?);
+        }
+        Ok(serde_json::to_vec(&Value::Object(obj))?)
     }
 
     /// Plaintext bytes that block `index` contributes, after the `size` cut.

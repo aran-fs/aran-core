@@ -14,7 +14,12 @@ import (
 var DefaultKey = []byte("Yes,We_Loving_U.")
 
 // DefaultBlockSize is the standard manifest block size (4 MiB).
-const DefaultBlockSize = 4 * 1024 * 1024
+const (
+	DefaultBlockSize = 4 * 1024 * 1024
+	MaxManifestBytes = 16 * 1024 * 1024
+	MaxBlockBytes    = 64 * 1024 * 1024
+	MaxEntries       = 200_000
+)
 
 var ErrBlockIntegrity = errors.New("block hash mismatch")
 
@@ -56,32 +61,42 @@ func BlockHash(data []byte) string {
 
 // ParseManifest parses and validates a .Aran manifest JSON document.
 func ParseManifest(raw []byte) (*Manifest, error) {
+	if len(raw) > MaxManifestBytes {
+		return nil, fmt.Errorf("invalid .Aran manifest: size %d exceeds %d byte limit", len(raw), MaxManifestBytes)
+	}
 	var wire struct {
 		BlockList []string `json:"block_list"`
 		BlockSize *int     `json:"block_size"`
 		Method    string   `json:"method"`
 		Size      *int64   `json:"size"`
-		Key       string   `json:"key"`
+		Key       *string  `json:"key"`
 		KeyWrap   *KeyWrap `json:"key_wrap"`
 	}
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return nil, fmt.Errorf("parse .Aran manifest: %w", err)
 	}
-	if len(wire.BlockList) == 0 {
-		return nil, errors.New("invalid .Aran manifest: empty block_list")
+	if len(wire.BlockList) == 0 || len(wire.BlockList) > MaxEntries {
+		return nil, fmt.Errorf("invalid .Aran manifest: block_list length %d (must be 1..%d)", len(wire.BlockList), MaxEntries)
+	}
+	if wire.Key != nil && wire.KeyWrap != nil {
+		return nil, errors.New("invalid .Aran manifest: key and key_wrap are mutually exclusive")
 	}
 
+	keyStr := ""
+	if wire.Key != nil {
+		keyStr = *wire.Key
+	}
 	m := &Manifest{
 		Method:  "AES",
-		Key:     wire.Key,
+		Key:     keyStr,
 		KeyWrap: wire.KeyWrap,
 	}
 	if strings.TrimSpace(wire.Method) != "" {
 		m.Method = strings.ToUpper(strings.TrimSpace(wire.Method))
 	}
 	if wire.BlockSize != nil {
-		if *wire.BlockSize <= 0 {
-			return nil, fmt.Errorf("invalid .Aran manifest: block_size must be > 0")
+		if *wire.BlockSize <= 0 || *wire.BlockSize > MaxBlockBytes {
+			return nil, fmt.Errorf("invalid .Aran manifest: block_size %d out of range 1..%d", *wire.BlockSize, MaxBlockBytes)
 		}
 		m.BlockSize = *wire.BlockSize
 	} else {
@@ -107,6 +122,9 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 		if i < lastIdx && ds != m.BlockSize {
 			return nil, fmt.Errorf("invalid interior block %d data_size %d != block_size %d", i, ds, m.BlockSize)
 		}
+		if sumSize > (1<<62)-int64(ds) {
+			return nil, errors.New("invalid .Aran manifest: total size overflow")
+		}
 		m.BlockList = append(m.BlockList, BlockEntry{
 			Hash:     strings.ToUpper(hash),
 			DataSize: ds,
@@ -130,8 +148,11 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 
 // Marshal serializes a Manifest to canonical .Aran JSON bytes.
 func (m *Manifest) Marshal() ([]byte, error) {
-	if len(m.BlockList) == 0 {
-		return nil, errors.New("cannot marshal manifest with empty block_list")
+	if len(m.BlockList) == 0 || len(m.BlockList) > MaxEntries {
+		return nil, fmt.Errorf("cannot marshal manifest with %d entries (must be 1..%d)", len(m.BlockList), MaxEntries)
+	}
+	if m.Key != "" && m.KeyWrap != nil {
+		return nil, errors.New("cannot marshal manifest with both key and key_wrap")
 	}
 	list := make([]string, len(m.BlockList))
 	for i, e := range m.BlockList {

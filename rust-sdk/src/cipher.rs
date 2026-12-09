@@ -1,8 +1,43 @@
-//! Block decryption for every `.Aran` method (Metafile ARAN-FORMAT.md §4).
+//! Block encryption & decryption for every `.Aran` method (Metafile ARAN-FORMAT.md §4).
 use super::manifest::{Method, DEFAULT_KEY, MAX_BLOCK_BYTES};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use cipher::{generic_array::GenericArray, BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
+use cipher::{
+    generic_array::GenericArray, BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut,
+    KeyInit, KeyIvInit,
+};
+use ring::{
+    aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},
+    hkdf, hmac,
+    rand::{SecureRandom, SystemRandom},
+};
 use rsa::{pkcs1::DecodeRsaPrivateKey, traits::PublicKeyParts, Pkcs1v15Encrypt, RsaPrivateKey};
+
+const AES_GCM_INFO: &[u8] = b"aran-block-aes-gcm-v1";
+const AES_GCM_DET_ENC_INFO: &[u8] = b"aran-block-aes-gcm-det-enc-v1";
+const AES_GCM_DET_NONCE_INFO: &[u8] = b"aran-block-aes-gcm-det-nonce-v1";
+const AES_GCM_NONCE_SIZE: usize = 12;
+const AES_GCM_TAG_SIZE: usize = 16;
+const AES_GCM_OVERHEAD: usize = AES_GCM_NONCE_SIZE + AES_GCM_TAG_SIZE;
+
+struct Len32;
+impl hkdf::KeyType for Len32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+fn hkdf_block_key(key: &[u8], info: &[u8]) -> Result<[u8; 32]> {
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]);
+    let prk = salt.extract(key);
+    let info_slices = [info];
+    let okm = prk
+        .expand(&info_slices, Len32)
+        .map_err(|_| anyhow!("HKDF-SHA256 expand failed"))?;
+    let mut out = [0u8; 32];
+    okm.fill(&mut out)
+        .map_err(|_| anyhow!("HKDF-SHA256 fill failed"))?;
+    Ok(out)
+}
 
 /// The format's built-in sample keypair (Metafile android-sdk AranRsa.samplePrivate,
 /// caddy-aran/aran/encrypt.go), used when an RSA manifest carries the default key.
@@ -77,6 +112,14 @@ impl Cipher {
     pub fn ciphertext_sizes(&self, block_size: usize) -> Vec<usize> {
         match self.method {
             Method::Aes | Method::Blowfish | Method::None => vec![block_size],
+            Method::AesGcm | Method::AesGcmDet => {
+                let framed = block_size.saturating_add(AES_GCM_OVERHEAD);
+                if framed <= MAX_BLOCK_BYTES {
+                    vec![framed]
+                } else {
+                    Vec::new()
+                }
+            }
             Method::Rsa => {
                 let rsa = self.rsa.as_ref().expect("RSA key parsed in new");
                 let size = block_size.div_ceil(rsa.chunk) * rsa.modulus_bytes;
@@ -122,6 +165,30 @@ impl Cipher {
                         anyhow!("Invalid .Aran AES ciphertext ({} bytes)", ciphertext.len())
                     })?;
                 buffer
+            }
+            Method::AesGcm | Method::AesGcmDet => {
+                ensure!(
+                    ciphertext.len() > AES_GCM_OVERHEAD,
+                    "Invalid .Aran AES-GCM ciphertext length {}",
+                    ciphertext.len()
+                );
+                let info = if self.method == Method::AesGcmDet {
+                    AES_GCM_DET_ENC_INFO
+                } else {
+                    AES_GCM_INFO
+                };
+                let k_enc = hkdf_block_key(&self.key, info)?;
+                let aead = LessSafeKey::new(
+                    UnboundKey::new(&AES_256_GCM, &k_enc)
+                        .map_err(|_| anyhow!("AES-256-GCM key init failed"))?,
+                );
+                let nonce: [u8; AES_GCM_NONCE_SIZE] =
+                    ciphertext[..AES_GCM_NONCE_SIZE].try_into().unwrap();
+                let mut buf = ciphertext[AES_GCM_NONCE_SIZE..].to_vec();
+                let plain = aead
+                    .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut buf)
+                    .map_err(|_| anyhow!("AES-GCM authentication failed"))?;
+                plain.to_vec()
             }
             Method::Blowfish => {
                 let length = if self.key.len() < 4 {
@@ -177,6 +244,103 @@ impl Cipher {
             plaintext.len()
         );
         Ok(plaintext)
+    }
+
+    /// Encrypts one plaintext chunk (1..=block_size bytes) into ciphertext per ARAN-FORMAT.md §4.
+    pub fn encrypt(&self, data: &[u8], block_size: usize) -> Result<Vec<u8>> {
+        ensure!(!data.is_empty(), "Cannot encrypt empty plaintext block");
+        ensure!(
+            data.len() <= block_size && block_size <= MAX_BLOCK_BYTES,
+            "Invalid plaintext length {} for block_size {block_size}",
+            data.len()
+        );
+        let mut padded = Vec::with_capacity(block_size);
+        padded.extend_from_slice(data);
+        if padded.len() < block_size {
+            let pad_len = block_size - padded.len();
+            let mut rnd = vec![0u8; pad_len];
+            SystemRandom::new()
+                .fill(&mut rnd)
+                .map_err(|_| anyhow!("CSPRNG failed for block padding"))?;
+            padded.extend_from_slice(&rnd);
+        }
+
+        match self.method {
+            Method::Aes => {
+                ensure!(block_size.is_multiple_of(16), "AES block_size must be a multiple of 16");
+                let key = repeat(&self.key, 32);
+                let mut buf = padded;
+                cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, DEFAULT_KEY)
+                    .expect("32-byte key and 16-byte IV")
+                    .encrypt_padded_mut::<cipher::block_padding::NoPadding>(&mut buf, block_size)
+                    .map_err(|_| anyhow!("AES-CBC encrypt failed"))?;
+                Ok(buf)
+            }
+            Method::AesGcm | Method::AesGcmDet => {
+                ensure!(
+                    block_size.saturating_add(AES_GCM_OVERHEAD) <= MAX_BLOCK_BYTES,
+                    "AES-GCM ciphertext exceeds 64 MiB limit"
+                );
+                let deterministic = self.method == Method::AesGcmDet;
+                let info = if deterministic { AES_GCM_DET_ENC_INFO } else { AES_GCM_INFO };
+                let k_enc = hkdf_block_key(&self.key, info)?;
+                let nonce: [u8; AES_GCM_NONCE_SIZE] = if deterministic {
+                    let k_nonce = hkdf_block_key(&self.key, AES_GCM_DET_NONCE_INFO)?;
+                    let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &k_nonce), &padded);
+                    tag.as_ref()[..AES_GCM_NONCE_SIZE].try_into().unwrap()
+                } else {
+                    let mut n = [0u8; AES_GCM_NONCE_SIZE];
+                    SystemRandom::new()
+                        .fill(&mut n)
+                        .map_err(|_| anyhow!("CSPRNG failed for AES-GCM nonce"))?;
+                    n
+                };
+                let aead = LessSafeKey::new(
+                    UnboundKey::new(&AES_256_GCM, &k_enc)
+                        .map_err(|_| anyhow!("AES-256-GCM key init failed"))?,
+                );
+                let mut sealed = padded;
+                aead.seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::empty(),
+                    &mut sealed,
+                )
+                .map_err(|_| anyhow!("AES-GCM seal failed"))?;
+                let mut out = Vec::with_capacity(AES_GCM_NONCE_SIZE + sealed.len());
+                out.extend_from_slice(&nonce);
+                out.extend_from_slice(&sealed);
+                Ok(out)
+            }
+            Method::Blowfish => {
+                ensure!(block_size.is_multiple_of(8), "BLOWFISH block_size must be a multiple of 8");
+                let length = if self.key.len() < 4 { 56 } else { self.key.len().min(56) };
+                let engine: blowfish::Blowfish =
+                    blowfish::Blowfish::new_from_slice(&repeat(&self.key, length))
+                        .map_err(|_| anyhow!("Invalid .Aran Blowfish key ({length} bytes)"))?;
+                let mut out = padded;
+                for chunk in out.as_chunks_mut::<8>().0 {
+                    engine.encrypt_block(GenericArray::from_mut_slice(chunk));
+                }
+                Ok(out)
+            }
+            Method::Sm4 => {
+                // Python/Android PKCS#7 ECB framing per ARAN-FORMAT.md §4.5
+                let pad_len = 16 - (padded.len() % 16);
+                ensure!(
+                    padded.len().saturating_add(pad_len) <= MAX_BLOCK_BYTES,
+                    "SM4 PKCS#7 ciphertext exceeds 64 MiB limit"
+                );
+                let engine = sm4::Sm4::new_from_slice(&repeat(&self.key, 16)).expect("16-byte key");
+                let mut out = padded;
+                out.extend(std::iter::repeat_n(pad_len as u8, pad_len));
+                for chunk in out.as_chunks_mut::<16>().0 {
+                    engine.encrypt_block(GenericArray::from_mut_slice(chunk));
+                }
+                Ok(out)
+            }
+            Method::None => Ok(padded),
+            Method::Rsa => bail!("RSA block encryption is not implemented in Rust SDK; use AES-GCM or AES-GCM-DET"),
+        }
     }
 }
 

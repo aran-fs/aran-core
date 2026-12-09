@@ -17,11 +17,13 @@ type BlockUploader interface {
 
 // EncryptOptions controls how EncryptStream creates a .Aran manifest and blocks.
 type EncryptOptions struct {
-	Method          string
-	BlockSize       int
-	Key             []byte
-	EmbedPlainKey   bool
-	WrapPassword    []byte // if non-empty, wraps Key in manifest.key_wrap
+	Method           string
+	BlockSize        int
+	Key              []byte
+	EmbedPlainKey    bool
+	WrapPassword     []byte // if non-empty, wraps Key in manifest.key_wrap (PBKDF2-SHA256)
+	WrapKEMPublicKey []byte // if non-empty, wraps Key in manifest.key_wrap (FIPS 203 ML-KEM)
+	WrapKEM          string // "ml-kem-768" (default) or "ml-kem-1024"
 }
 
 // EncryptStream reads plaintext from src, splits into block_size chunks, encrypts each chunk,
@@ -35,9 +37,12 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 	if blockSize <= 0 {
 		blockSize = DefaultBlockSize
 	}
+	if blockSize > MaxBlockBytes {
+		return nil, nil, fmt.Errorf("block_size %d exceeds maximum %d", blockSize, MaxBlockBytes)
+	}
 	key := opts.Key
 	if len(key) == 0 {
-		if len(opts.WrapPassword) > 0 {
+		if len(opts.WrapPassword) > 0 || len(opts.WrapKEMPublicKey) > 0 {
 			rnd := make([]byte, 32)
 			if _, err := rand.Read(rnd); err != nil {
 				return nil, nil, fmt.Errorf("generate random key: %w", err)
@@ -121,7 +126,13 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 		Method:    method,
 		Size:      totalSize,
 	}
-	if len(opts.WrapPassword) > 0 {
+	if len(opts.WrapKEMPublicKey) > 0 {
+		kw, err := WrapKeyMLKEM(key, opts.WrapKEMPublicKey, opts.WrapKEM)
+		if err != nil {
+			return nil, nil, fmt.Errorf("wrap key (ml-kem): %w", err)
+		}
+		m.KeyWrap = kw
+	} else if len(opts.WrapPassword) > 0 {
 		kw, err := WrapKey(key, opts.WrapPassword)
 		if err != nil {
 			return nil, nil, fmt.Errorf("wrap key: %w", err)

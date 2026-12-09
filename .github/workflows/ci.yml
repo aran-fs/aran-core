@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  go-sdk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,3 +47,27 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew :aran:testDebugUnitTest :aran:lintDebug :aran:assembleRelease
+
+  python-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and test Python SDK
+        working-directory: python-sdk
+        run: |
+          pip install -e ".[dev]"
+          pytest -v
+
+  js-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test JS SDK
+        working-directory: js-sdk
+        run: npm test
