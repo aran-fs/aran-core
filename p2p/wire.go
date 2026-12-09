@@ -103,11 +103,12 @@ func UnmarshalPacket(data []byte) (*Packet, error) {
 	if len(data) < off+4 {
 		return nil, errors.New("truncated payload length")
 	}
-	pl := int(binary.LittleEndian.Uint32(data[off : off+4]))
+	plU32 := binary.LittleEndian.Uint32(data[off : off+4])
 	off += 4
-	if len(data) < off+pl {
+	if uint64(plU32) > uint64(len(data)-off) {
 		return nil, errors.New("truncated payload")
 	}
+	pl := int(plU32)
 	p.Payload = append([]byte(nil), data[off:off+pl]...)
 	return p, nil
 }

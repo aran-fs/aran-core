@@ -90,7 +90,8 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 
 	m.BlockList = make([]BlockEntry, 0, len(wire.BlockList))
 	var sumSize int64
-	for _, entry := range wire.BlockList {
+	lastIdx := len(wire.BlockList) - 1
+	for i, entry := range wire.BlockList {
 		parts := strings.SplitN(entry, ",", 2)
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("invalid block_list entry %q", entry)
@@ -100,8 +101,11 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 			return nil, err
 		}
 		ds, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-		if err != nil || ds < 0 {
-			return nil, fmt.Errorf("invalid data_size in %q", entry)
+		if err != nil || ds < 0 || ds > m.BlockSize {
+			return nil, fmt.Errorf("invalid data_size in %q (must be 0..%d)", entry, m.BlockSize)
+		}
+		if i < lastIdx && ds != m.BlockSize {
+			return nil, fmt.Errorf("invalid interior block %d data_size %d != block_size %d", i, ds, m.BlockSize)
 		}
 		m.BlockList = append(m.BlockList, BlockEntry{
 			Hash:     strings.ToUpper(hash),
@@ -113,6 +117,9 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 	if wire.Size != nil {
 		if *wire.Size < 0 {
 			return nil, fmt.Errorf("invalid .Aran manifest: negative size")
+		}
+		if *wire.Size != sumSize {
+			return nil, fmt.Errorf("invalid .Aran manifest: declared size %d != sum of block sizes %d", *wire.Size, sumSize)
 		}
 		m.Size = *wire.Size
 	} else {

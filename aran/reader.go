@@ -39,6 +39,9 @@ type inflightBlock struct {
 	err  error
 }
 
+// NewReader creates a streaming decrypted reader over manifest using an already-resolved key.
+// Callers working with manifests that embed keys or key_wrap should resolve the key first
+// with ResolveKey (or use NewReaderWithPassword). If key is empty, DefaultKey is used.
 func NewReader(ctx context.Context, manifest *Manifest, key []byte, fetcher BlockFetcher, prefetchAhead int) *Reader {
 	if ctx == nil {
 		ctx = context.Background()
@@ -59,6 +62,15 @@ func NewReader(ctx context.Context, manifest *Manifest, key []byte, fetcher Bloc
 		maxItems:      8,
 		inflight:      make(map[string]*inflightBlock),
 	}
+}
+
+// NewReaderWithPassword resolves the decryption key via ResolveKey and returns a Reader.
+func NewReaderWithPassword(ctx context.Context, manifest *Manifest, explicitKey, password []byte, fetcher BlockFetcher, prefetchAhead int) (*Reader, error) {
+	key, err := ResolveKey(explicitKey, manifest, password)
+	if err != nil {
+		return nil, err
+	}
+	return NewReader(ctx, manifest, key, fetcher, prefetchAhead), nil
 }
 
 func (r *Reader) Size() int64 { return r.manifest.Size }
@@ -165,6 +177,9 @@ func (r *Reader) ReadAt(p []byte, offset int64) (int, error) {
 		written += n
 	}
 
+	if int64(written) < remaining {
+		return written, io.ErrUnexpectedEOF
+	}
 	if written < len(p) && offset+int64(written) >= r.manifest.Size {
 		return written, io.EOF
 	}

@@ -46,6 +46,11 @@ func TestParseByteSizeAndDefaults(t *testing.T) {
 	if _, err := ParseByteSize("-5MB"); err == nil {
 		t.Fatal("expected negative size to fail")
 	}
+	for _, bad := range []string{"NaNB", "InfGB", "1e30B"} {
+		if _, err := ParseByteSize(bad); err == nil {
+			t.Fatalf("expected %q to be rejected", bad)
+		}
+	}
 	cfg := DefaultClientConfig(uuid.Nil)
 	if cfg.WebDAVListen == "" || cfg.CacheMemBytes == "" || cfg.CacheDiskBytes == "" {
 		t.Fatalf("DefaultClientConfig missing defaults: %+v", cfg)

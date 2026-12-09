@@ -80,6 +80,10 @@ type Node struct {
 	conn        *net.UDPConn
 	disc        *DiscoveryClient
 
+	lifecycleMu sync.Mutex
+	started     bool
+	closed      bool
+
 	stopCh     chan struct{}
 	stopOnce   sync.Once
 	discCtx    context.Context
@@ -96,6 +100,7 @@ type Node struct {
 	discovered       []DiscoveredPeer
 	knownDiscPeerIDs map[string]bool
 	knownDiscAddrs   map[string]bool
+	knownDiscIPs     map[string]bool
 	staticPeerAddrs  map[string]bool
 	lastOnDemandRef  time.Time
 
@@ -149,6 +154,17 @@ func canonicalUDPKey(addr *net.UDPAddr) string {
 	return net.JoinHostPort(ip.String(), strconv.Itoa(addr.Port))
 }
 
+func canonicalIP(addr *net.UDPAddr) string {
+	if addr == nil || addr.IP == nil {
+		return ""
+	}
+	ip := addr.IP
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.String()
+}
+
 // decodePeerIDPayload normalizes both 16-byte raw binary IDs (Metafile / BlockServer wire format)
 // and 32-char hex string IDs into lowercase 32-char hex.
 func decodePeerIDPayload(payload []byte) string {
@@ -199,6 +215,7 @@ func NewNode(opts Options) *Node {
 		serveCache:       newServeBlockCache(opts.ServeCacheBytes),
 		knownDiscPeerIDs: make(map[string]bool),
 		knownDiscAddrs:   make(map[string]bool),
+		knownDiscIPs:     make(map[string]bool),
 		staticPeerAddrs:  staticSet,
 		authPeers:        make(map[string]time.Time),
 		pongWaiters:      make(map[uint32]chan pongMsg),
@@ -210,6 +227,15 @@ func NewNode(opts Options) *Node {
 }
 
 func (n *Node) Start() error {
+	n.lifecycleMu.Lock()
+	defer n.lifecycleMu.Unlock()
+	if n.closed {
+		return errors.New("p2p node is closed")
+	}
+	if n.started {
+		return errors.New("p2p node already started")
+	}
+
 	addr := &net.UDPAddr{Port: n.opts.Port}
 	// Prefer dual-stack ("udp") to support both IPv4 and IPv6 peers; fall back to "udp4".
 	conn, err := net.ListenUDP("udp", addr)
@@ -222,6 +248,7 @@ func (n *Node) Start() error {
 	_ = conn.SetReadBuffer(4 << 20)
 	_ = conn.SetWriteBuffer(4 << 20)
 	n.conn = conn
+	n.started = true
 
 	localPort := conn.LocalAddr().(*net.UDPAddr).Port
 	if strings.TrimSpace(n.opts.DiscoveryURL) != "" && strings.TrimSpace(n.opts.Group) != "" {
@@ -257,19 +284,25 @@ func (n *Node) Start() error {
 
 func (n *Node) Close() {
 	n.stopOnce.Do(func() {
+		n.lifecycleMu.Lock()
+		n.closed = true
+		conn := n.conn
+		disc := n.disc
+		n.lifecycleMu.Unlock()
+
 		// 1. Cancel and wait for discoveryLoop to stop BEFORE unregistering so no in-flight
 		//    register/heartbeat can recreate our peer entry after Unregister completes.
 		n.discCancel()
 		close(n.stopCh)
 		n.discWg.Wait()
 
-		if n.disc != nil {
+		if disc != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = n.disc.Unregister(ctx)
+			_ = disc.Unregister(ctx)
 			cancel()
 		}
-		if n.conn != nil {
-			_ = n.conn.Close()
+		if conn != nil {
+			_ = conn.Close()
 		}
 		n.wg.Wait()
 	})
@@ -346,6 +379,7 @@ func (n *Node) Stats() Stats {
 func (n *Node) updateDiscoveredPeers(peers []DiscoveredPeer) {
 	idSet := make(map[string]bool, len(peers))
 	addrSet := make(map[string]bool, len(peers)*2)
+	ipSet := make(map[string]bool, len(peers)*2)
 	for _, dp := range peers {
 		if dp.ID == n.peerID {
 			continue
@@ -356,6 +390,9 @@ func (n *Node) updateDiscoveredPeers(peers []DiscoveredPeer) {
 		for _, c := range dp.Cands {
 			if ua, err := net.ResolveUDPAddr("udp", c.Addr); err == nil {
 				addrSet[canonicalUDPKey(ua)] = true
+				if ip := canonicalIP(ua); ip != "" {
+					ipSet[ip] = true
+				}
 			}
 		}
 	}
@@ -363,6 +400,7 @@ func (n *Node) updateDiscoveredPeers(peers []DiscoveredPeer) {
 	n.discovered = peers
 	n.knownDiscPeerIDs = idSet
 	n.knownDiscAddrs = addrSet
+	n.knownDiscIPs = ipSet
 	n.peersMu.Unlock()
 }
 
@@ -540,19 +578,25 @@ func (n *Node) isAuthorizedPeer(addr *net.UDPAddr) bool {
 
 func (n *Node) isKnownMemberForPing(addr *net.UDPAddr, senderID string) bool {
 	key := canonicalUDPKey(addr)
+	ip := canonicalIP(addr)
 	n.peersMu.RLock()
 	defer n.peersMu.RUnlock()
 	if n.staticPeerAddrs[key] {
 		return true
 	}
 	if n.disc == nil {
-		// Static-only mode (no discovery server): matching group + non-empty valid peer ID
+		// When static peers are explicitly configured without discovery, treat them as an allowlist.
+		if len(n.staticPeerAddrs) > 0 {
+			return false
+		}
+		// Open group seeder mode (neither discovery nor static allowlist): require matching group + valid peer ID.
 		return senderID != ""
 	}
-	if senderID != "" && n.knownDiscPeerIDs[senderID] {
+	if n.knownDiscAddrs[key] {
 		return true
 	}
-	return n.knownDiscAddrs[key]
+	// Allow NAT-remapped ports from the same discovered peer IP when the peer ID matches discovery.
+	return senderID != "" && n.knownDiscPeerIDs[senderID] && ip != "" && n.knownDiscIPs[ip]
 }
 
 func (n *Node) sendPong(pkt *Packet, remote *net.UDPAddr) {
@@ -939,8 +983,15 @@ func (n *Node) FetchBlock(ctx context.Context, hash string) ([]byte, error) {
 				}
 
 			case MsgBlockResponse:
+				const maxReassemblyBytes = 64 << 20
 				rHash, idx, tot, fragData, ok := DecodeBlockResponsePayload(msg.pkt.Payload)
 				if !ok || rHash != hash || tot == 0 || int(idx) >= int(tot) {
+					continue
+				}
+				if len(fragData) == 0 || len(fragData) > MaxFragmentDataSize {
+					continue
+				}
+				if int64(tot)*int64(MaxFragmentDataSize) > maxReassemblyBytes {
 					continue
 				}
 				lastRx = time.Now()
