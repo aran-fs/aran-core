@@ -157,20 +157,22 @@
     return /^(web\+)?aran:/i.test(String(s).trim());
   }
 
-  // Parse and validate a single block_list entry ("<40-hex-sha1>,<data_size>").
+  // Parse and validate a single block_list entry ("<40-hex-sha1>,<data_size>[,...]").
   function parseBlockEntry(entry, blockSize, allowZero) {
     if (typeof entry !== 'string') {
       throw new Error('Manifest block_list entry must be a string');
     }
-    const comma = entry.lastIndexOf(',');
+    const comma = entry.indexOf(',');
     if (comma !== 40) {
       throw new Error('Invalid block_list entry: ' + entry);
     }
-    const hash = entry.slice(0, comma);
+    const hash = entry.slice(0, comma).toUpperCase();
     if (!HASH_RE.test(hash)) {
       throw new Error('Invalid block hash in manifest: ' + hash);
     }
-    const rawSize = entry.slice(comma + 1);
+    const rest = entry.slice(comma + 1);
+    const nextComma = rest.indexOf(',');
+    const rawSize = nextComma === -1 ? rest : rest.slice(0, nextComma);
     if (!/^[0-9]+$/.test(rawSize)) {
       throw new Error('Invalid block data_size in manifest: ' + rawSize);
     }
@@ -187,6 +189,9 @@
   function normalizeManifest(m) {
     if (!m || typeof m !== 'object' || Array.isArray(m) || !Array.isArray(m.block_list)) {
       throw new Error('Manifest missing block_list');
+    }
+    if (m.block_list.length === 0) {
+      throw new Error('Manifest block_list must not be empty');
     }
     const hasKey = Object.prototype.hasOwnProperty.call(m, 'key') && m.key !== undefined && m.key !== null;
     const hasKeyWrap = Object.prototype.hasOwnProperty.call(m, 'key_wrap') && m.key_wrap !== undefined && m.key_wrap !== null;
@@ -431,11 +436,17 @@
 
   function assertBufferable(manifest, limit) {
     const cap = limit == null ? 64 * 1024 * 1024 : limit;
+    if (!manifest || !Array.isArray(manifest.block_list) || manifest.block_list.length === 0) {
+      throw new Error('Manifest block_list must not be empty');
+    }
     const allowZero = manifest.block_list.length === 1;
     const sum = manifest.block_list.reduce((n, entry) => {
-      if (!/^[a-f0-9]{40},[0-9]+$/i.test(entry)) return NaN;
-      const size = Number(entry.split(',')[1]);
-      return Number.isSafeInteger(size) && size >= (allowZero ? 0 : 1) ? n + size : NaN;
+      try {
+        const ent = parseBlockEntry(entry, manifest.block_size, allowZero);
+        return n + ent.dataSize;
+      } catch (e) {
+        return NaN;
+      }
     }, 0);
     if (!Number.isSafeInteger(sum) || sum < 0 || sum > cap ||
         !Number.isSafeInteger(manifest.size) || manifest.size < 0 || manifest.size > cap) {
@@ -1374,49 +1385,352 @@
     throw new Error('WebCrypto unavailable for AES-CBC encryption');
   }
 
-  // Encrypt a Uint8Array into content-addressed ciphertext blocks + a .Aran manifest object.
-  async function encryptFile(data, opts) {
+  function _hasNonEmptySecret(v) {
+    if (v == null) return false;
+    if (typeof v === 'string') return v.length > 0;
+    if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) return v.byteLength > 0;
+    return Boolean(v);
+  }
+
+  function _prepareEncryptConfig(opts) {
     const o = opts || {};
-    const bytes = ArrayBuffer.isView(data)
-      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-      : new Uint8Array(data);
-    if (bytes.length === 0) throw new Error('Cannot encrypt empty file');
+    const hasKem = _hasNonEmptySecret(o.kemPublicKey);
+    const hasPw = _hasNonEmptySecret(o.password);
+    const hasEmbed = Boolean(o.embedKey);
+    if ((hasKem ? 1 : 0) + (hasPw ? 1 : 0) + (hasEmbed ? 1 : 0) > 1) {
+      throw new Error('kemPublicKey, password, and embedKey are mutually exclusive');
+    }
     const method = String(o.method || 'AES-GCM-DET').toUpperCase();
-    const blockSize = o.blockSize || (4 * 1024 * 1024);
+    const blockSize = o.blockSize == null ? 4 * 1024 * 1024 : o.blockSize;
+    if (!Number.isSafeInteger(blockSize) || blockSize <= 0 || blockSize > MAX_BLOCK_BYTES) {
+      throw new Error('Invalid blockSize: ' + blockSize);
+    }
     let key = o.key;
-    if (key == null || (typeof key === 'string' && !key.length) || (ArrayBuffer.isView(key) && !key.byteLength)) {
-      if (o.password || o.kemPublicKey) {
+    if (key == null || (typeof key === 'string' && !key.length) || ((ArrayBuffer.isView(key) || key instanceof ArrayBuffer) && !key.byteLength)) {
+      if (hasPw || hasKem) {
         key = crypto.getRandomValues(new Uint8Array(32));
       } else {
         key = DEFAULT_KEY;
       }
     }
     const encryptor = makeEncryptor(method, key);
-    const blocks = new Map();
-    const blockList = [];
-    for (let off = 0; off < bytes.length; off += blockSize) {
-      const end = Math.min(off + blockSize, bytes.length);
-      const chunk = bytes.subarray(off, end);
-      const ct = await encryptor(chunk, blockSize);
-      const hash = await sha1Hex(ct);
-      if (!blocks.has(hash)) blocks.set(hash, ct);
-      blockList.push(hash + ',' + chunk.length);
-    }
+    return { o, hasKem, hasPw, hasEmbed, method, blockSize, key, encryptor };
+  }
+
+  async function _finalizeManifest(cfg, blockList, totalSize) {
     const manifest = {
       block_list: blockList,
-      block_size: blockSize,
-      method,
-      size: bytes.length,
+      block_size: cfg.blockSize,
+      method: cfg.method,
+      size: totalSize,
     };
-    if (o.kemPublicKey) {
-      manifest.key_wrap = await wrapKeyMLKEM(key, o.kemPublicKey, o.kem || 'ml-kem-768');
-    } else if (o.password) {
-      manifest.key_wrap = await wrapKey(key, o.password);
-    } else if (o.embedKey) {
-      if (typeof key !== 'string') throw new Error('embedKey requires a UTF-8 string key');
-      manifest.key = key;
+    if (cfg.hasKem) {
+      manifest.key_wrap = await wrapKeyMLKEM(cfg.key, cfg.o.kemPublicKey, cfg.o.kem || 'ml-kem-768');
+    } else if (cfg.hasPw) {
+      manifest.key_wrap = await wrapKey(cfg.key, cfg.o.password);
+    } else if (cfg.hasEmbed) {
+      if (typeof cfg.key !== 'string') throw new Error('embedKey requires a UTF-8 string key');
+      manifest.key = cfg.key;
     }
+    return manifest;
+  }
+
+  // Encrypt a Uint8Array into content-addressed ciphertext blocks + a .Aran manifest object.
+  async function encryptFile(data, opts) {
+    const cfg = _prepareEncryptConfig(opts);
+    const bytes = ArrayBuffer.isView(data)
+      ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      : new Uint8Array(data);
+    const blocks = new Map();
+    const blockList = [];
+    if (bytes.length === 0) {
+      const sentinel = crypto.getRandomValues(new Uint8Array(1));
+      const ct = await cfg.encryptor(sentinel, cfg.blockSize);
+      const hash = await sha1Hex(ct);
+      blocks.set(hash, ct);
+      blockList.push(hash + ',0');
+    } else {
+      for (let off = 0; off < bytes.length; off += cfg.blockSize) {
+        if (blockList.length >= MAX_ENTRIES) {
+          throw new Error('Manifest block_list exceeds maximum entry count (' + MAX_ENTRIES + ')');
+        }
+        const end = Math.min(off + cfg.blockSize, bytes.length);
+        const chunk = bytes.subarray(off, end);
+        const ct = await cfg.encryptor(chunk, cfg.blockSize);
+        const hash = await sha1Hex(ct);
+        if (!blocks.has(hash)) blocks.set(hash, ct);
+        blockList.push(hash + ',' + chunk.length);
+      }
+    }
+    const manifest = await _finalizeManifest(cfg, blockList, bytes.length);
     return { blocks, manifest };
+  }
+
+  // Encrypt a Web ReadableStream or (Async)Iterable<Uint8Array> into blocks + a .Aran manifest.
+  async function encryptStream(readable, opts) {
+    const cfg = _prepareEncryptConfig(opts);
+    const onBlock = typeof cfg.o.onBlock === 'function' ? cfg.o.onBlock : null;
+    const collectBlocks = cfg.o.collectBlocks != null ? Boolean(cfg.o.collectBlocks) : !onBlock;
+    const blocks = new Map();
+    const seen = new Set();
+    const blockList = [];
+    let totalSize = 0;
+
+    const emitPlainBlock = async (plainSlice) => {
+      if (blockList.length >= MAX_ENTRIES) {
+        throw new Error('Manifest block_list exceeds maximum entry count (' + MAX_ENTRIES + ')');
+      }
+      const ct = await cfg.encryptor(plainSlice, cfg.blockSize);
+      const hash = await sha1Hex(ct);
+      if (!seen.has(hash)) {
+        seen.add(hash);
+        if (onBlock) await onBlock(hash, ct);
+        if (collectBlocks) blocks.set(hash, ct);
+      }
+      blockList.push(hash + ',' + plainSlice.length);
+      totalSize += plainSlice.length;
+    };
+
+    const buf = new Uint8Array(cfg.blockSize);
+    let filled = 0;
+    const consumeChunk = async (rawChunk) => {
+      if (rawChunk == null) return;
+      const chunk = toUint8(rawChunk);
+      let off = 0;
+      while (off < chunk.length) {
+        if (filled === 0 && chunk.length - off >= cfg.blockSize) {
+          await emitPlainBlock(chunk.subarray(off, off + cfg.blockSize));
+          off += cfg.blockSize;
+        } else {
+          const take = Math.min(cfg.blockSize - filled, chunk.length - off);
+          buf.set(chunk.subarray(off, off + take), filled);
+          filled += take;
+          off += take;
+          if (filled === cfg.blockSize) {
+            await emitPlainBlock(buf);
+            filled = 0;
+          }
+        }
+      }
+    };
+
+    if (readable && typeof readable.getReader === 'function') {
+      const reader = readable.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          await consumeChunk(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else if (readable && (typeof readable[Symbol.asyncIterator] === 'function' || typeof readable[Symbol.iterator] === 'function')) {
+      for await (const chunk of readable) {
+        await consumeChunk(chunk);
+      }
+    } else {
+      throw new Error('encryptStream requires a ReadableStream or (Async)Iterable');
+    }
+
+    if (filled > 0) {
+      await emitPlainBlock(buf.subarray(0, filled));
+    } else if (blockList.length === 0) {
+      const sentinel = crypto.getRandomValues(new Uint8Array(1));
+      const ct = await cfg.encryptor(sentinel, cfg.blockSize);
+      const hash = await sha1Hex(ct);
+      seen.add(hash);
+      if (onBlock) await onBlock(hash, ct);
+      if (collectBlocks) blocks.set(hash, ct);
+      blockList.push(hash + ',0');
+    }
+
+    const manifest = await _finalizeManifest(cfg, blockList, totalSize);
+    return { blocks, manifest };
+  }
+
+  // Build a random-access / streaming reader over a manifest and fetchBlockFn(hash, index).
+  function createReader(manifest, fetchBlockFn, opts) {
+    if (typeof fetchBlockFn !== 'function') {
+      throw new Error('createReader requires fetchBlockFn(hash, index)');
+    }
+    const clone = manifest && typeof manifest === 'object'
+      ? Object.assign({}, manifest, {
+          block_list: Array.isArray(manifest.block_list) ? manifest.block_list.slice() : manifest.block_list,
+        })
+      : manifest;
+    const m = normalizeManifest(clone);
+    assertMethodSupported(m.method);
+    const entries = parseEntries(m);
+    const spans = [];
+    let offset = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const len = Math.min(entries[i].dataSize, Math.max(0, m.size - offset));
+      spans.push({ index: i, entry: entries[i], start: offset, end: offset + len });
+      offset += len;
+    }
+
+    const o = opts || {};
+    const cacheCap = o.cacheBlocks == null ? 4 : Math.max(0, Number(o.cacheBlocks) || 0);
+    const verifyHash = o.verifyHash !== false;
+    const cache = new Map();
+    let decryptorPromise = null;
+
+    const getDecryptor = () => {
+      if (!decryptorPromise) {
+        decryptorPromise = (async () => {
+          let effKey;
+          if (_hasNonEmptySecret(o.key)) {
+            effKey = o.key;
+          } else {
+            const secret = (m.key_wrap && m.key_wrap.kem)
+              ? (_hasNonEmptySecret(o.kemPrivateKey) ? o.kemPrivateKey : o.password)
+              : o.password;
+            effKey = await resolveKey(o.link || null, m, secret);
+          }
+          return makeDecryptor(m.method, effKey);
+        })();
+      }
+      return decryptorPromise;
+    };
+
+    const getPlainBlock = async (idx, signal) => {
+      if (signal) signal.throwIfAborted();
+      const entry = entries[idx];
+      const cacheKey = entry.hash + ':' + entry.dataSize;
+      if (cacheCap > 0 && cache.has(cacheKey)) {
+        const hit = cache.get(cacheKey);
+        cache.delete(cacheKey);
+        cache.set(cacheKey, hit);
+        return hit;
+      }
+      const dec = await getDecryptor();
+      const rawFetched = await fetchBlockFn(entry.hash, idx, signal ? { signal } : undefined);
+      if (signal) signal.throwIfAborted();
+      if (rawFetched == null) {
+        throw new Error('Missing block ' + entry.hash);
+      }
+      const raw = ArrayBuffer.isView(rawFetched)
+        ? new Uint8Array(rawFetched.buffer, rawFetched.byteOffset, rawFetched.byteLength)
+        : new Uint8Array(rawFetched);
+      if (verifyHash) {
+        const gotHash = await sha1Hex(raw);
+        if (gotHash !== entry.hash) {
+          throw new Error('Block SHA-1 mismatch for ' + entry.hash + ' (got ' + gotHash + ')');
+        }
+      }
+      const plain = await dec(raw, entry.dataSize, m.block_size);
+      if (cacheCap > 0) {
+        cache.set(cacheKey, plain);
+        if (cache.size > cacheCap) {
+          cache.delete(cache.keys().next().value);
+        }
+      }
+      return plain;
+    };
+
+    const normalizeBounds = (start, end) => {
+      const s = start == null ? 0 : start;
+      const e = end == null ? (m.size - 1) : end;
+      if (m.size === 0) {
+        if (s === 0 && e < 0) return { empty: true, start: 0, end: -1 };
+        throw new Error('Byte range out of bounds for empty file: ' + s + '..' + e);
+      }
+      if (!Number.isSafeInteger(s) || !Number.isSafeInteger(e) || s < 0 || s >= m.size || e < s) {
+        throw new Error('Invalid byte range: ' + s + '..' + e);
+      }
+      return { empty: false, start: s, end: Math.min(e, m.size - 1) };
+    };
+
+    async function readRange(start, end) {
+      if (o.signal) o.signal.throwIfAborted();
+      const bounds = normalizeBounds(start, end);
+      if (bounds.empty) {
+        await getDecryptor();
+        return new Uint8Array(0);
+      }
+      const out = new Uint8Array(bounds.end - bounds.start + 1);
+      let outOff = 0;
+      for (let i = 0; i < spans.length; i++) {
+        const sp = spans[i];
+        if (sp.end <= bounds.start) continue;
+        if (sp.start > bounds.end) break;
+        const plain = await getPlainBlock(sp.index, o.signal);
+        const copyStart = Math.max(bounds.start, sp.start) - sp.start;
+        const copyEnd = Math.min(bounds.end + 1, sp.end) - sp.start;
+        if (copyEnd > copyStart) {
+          out.set(plain.subarray(copyStart, copyEnd), outOff);
+          outOff += (copyEnd - copyStart);
+        }
+      }
+      return out;
+    }
+
+    async function readAll() {
+      if (o.signal) o.signal.throwIfAborted();
+      await getDecryptor();
+      if (m.size === 0) return new Uint8Array(0);
+      return readRange(0, m.size - 1);
+    }
+
+    function stream(rangeOpts) {
+      const ro = rangeOpts || {};
+      const sig = ro.signal || o.signal;
+      const bounds = normalizeBounds(ro.start, ro.end);
+      let spanIdx = 0;
+      let initialized = false;
+      return new ReadableStream({
+        async start() {
+          if (sig) sig.throwIfAborted();
+          while (spanIdx < spans.length && spans[spanIdx].end <= bounds.start) {
+            spanIdx++;
+          }
+        },
+        async pull(controller) {
+          try {
+            if (sig) sig.throwIfAborted();
+            if (!initialized) {
+              initialized = true;
+              await getDecryptor();
+            }
+            if (bounds.empty) {
+              controller.close();
+              return;
+            }
+            while (spanIdx < spans.length) {
+              const sp = spans[spanIdx];
+              if (sp.start > bounds.end) {
+                controller.close();
+                return;
+              }
+              spanIdx++;
+              const copyStart = Math.max(bounds.start, sp.start) - sp.start;
+              const copyEnd = Math.min(bounds.end + 1, sp.end) - sp.start;
+              if (copyEnd > copyStart) {
+                const plain = await getPlainBlock(sp.index, sig);
+                controller.enqueue(plain.slice(copyStart, copyEnd));
+                return;
+              }
+            }
+            controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+    }
+
+    return {
+      manifest: m,
+      size: m.size,
+      readRange,
+      readAll,
+      stream,
+    };
+  }
+
+  function decryptStream(manifest, fetchBlockFn, opts) {
+    return createReader(manifest, fetchBlockFn, opts).stream(opts);
   }
 
   const api = {
@@ -1441,6 +1755,9 @@
     makeDecryptor,
     makeEncryptor,
     encryptFile,
+    encryptStream,
+    createReader,
+    decryptStream,
     wrapKey,
     unwrapKey,
     wrapKeyMLKEM,

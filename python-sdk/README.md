@@ -20,20 +20,29 @@ pip install "aran-core[legacy]"
 ```python
 from aran_core import (
     AranFileDefine,
-    engine,
+    FallbackBlockSource,
+    HttpBlockSource,
+    LocalBlockStore,
     generate_mlkem_keypair,
-    unwrap_key,
-    wrap_key_mlkem,
 )
 
-engine.storage_path = "/tmp/aran-pool"
-
 ek, dk_seed = generate_mlkem_keypair("ml-kem-768")
-f = AranFileDefine(method="AES-GCM-DET", block_size=65536, key=b"my-secret-block-key")
+store = LocalBlockStore("/tmp/aran-pool")
+f = AranFileDefine(
+    method="AES-GCM-DET",
+    block_size=65536,
+    key=b"my-secret-block-key",
+    block_source=store,
+)
 f.write(b"hello post-quantum Aran!")
 f.save_file("/tmp/hello.txt.Aran", kem_public_key=ek, kem="ml-kem-768")
 
-r = AranFileDefine()
+# Local-first with HTTP mirror fallback (thread-safe, no global storage_path mutation)
+source = FallbackBlockSource([
+    store,
+    HttpBlockSource.from_manifest_url("https://cdn.ivjn.us/hello.txt.Aran"),
+])
+r = AranFileDefine(block_source=source)
 r.load_file("/tmp/hello.txt.Aran", kem_private_key=dk_seed)
 assert r.read() == b"hello post-quantum Aran!"
 ```

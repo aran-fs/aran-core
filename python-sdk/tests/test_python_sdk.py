@@ -264,6 +264,206 @@ class TestPythonSDK(unittest.TestCase):
             finally:
                 engine.storage_path = old_storage
 
+    def test_shared_canonical_vectors_fixture(self):
+        fixture_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "docs", "canonical-vectors.json")
+        )
+        if not os.path.isfile(fixture_path):
+            self.skipTest("docs/canonical-vectors.json not found")
+        with open(fixture_path, "r", encoding="utf-8") as fh:
+            vectors = json.load(fh)
+
+        det = vectors["aes_gcm_det"]
+        ct = encrypt_block(bytes.fromhex(det["plaintext_hex"]), "AES-GCM-DET", det["key"].encode("utf-8"), det["block_size"])
+        self.assertEqual(ct.hex(), det["ciphertext_hex"])
+        self.assertEqual(hashlib.sha1(ct).hexdigest().upper(), det["sha1"])
+
+        pw = vectors["password_key_wrap"]
+        self.assertEqual(unwrap_key(pw["key_wrap"], pw["password"]), pw["key"].encode("utf-8"))
+
+        for kem in ("ml-kem-768", "ml-kem-1024"):
+            entry = vectors["mlkem_key_wrap"][kem]
+            seed = base64.b64decode(entry["seed_b64"])
+            ek, _ = mlkem.keygen_from_seed(seed, kem)
+            self.assertEqual(hashlib.sha256(ek).hexdigest(), entry["ek_sha256"])
+            self.assertEqual(unwrap_key(entry["key_wrap"], seed), entry["key"].encode("utf-8"))
+
+    def test_per_instance_storage_path_cursor_offset_and_zero_byte_sentinel(self):
+        with tempfile.TemporaryDirectory() as pool_dir, tempfile.TemporaryDirectory() as manifest_dir:
+            sentinel_global = os.path.join(manifest_dir, "unused-global")
+            old_storage = engine.storage_path
+            engine.storage_path = sentinel_global
+            try:
+                manifest_path = os.path.join(manifest_dir, "streamed.bin.Aran")
+                wf = AranFileDefine(method="AES-GCM-DET", block_size=16, key=b"py-offset-secret", storage_path=pool_dir)
+                wf.write(b"0123456789")
+                self.assertEqual(wf.tell(), 10)
+                wf.write(b"abcdef")
+                self.assertEqual(wf.tell(), 16)
+                wf.write(b"XYZ")
+                self.assertEqual(wf.tell(), 19)
+                wf.seek(0)
+                self.assertEqual(wf.read(6), b"012345")
+                self.assertEqual(wf.read(4), b"6789")
+                self.assertEqual(wf.read(), b"abcdefXYZ")
+                self.assertEqual(wf.read(), b"")
+                wf.save_file(manifest_path)
+
+                self.assertFalse(os.path.exists(sentinel_global))
+
+                rf = AranFileDefine(storage_path=pool_dir)
+                rf.load_file(manifest_path, key=b"py-offset-secret")
+                self.assertEqual(rf.read(7), b"0123456")
+                self.assertEqual(rf.read(), b"789abcdefXYZ")
+
+                # Zero-byte sentinel roundtrip
+                empty_manifest = os.path.join(manifest_dir, "empty.bin.Aran")
+                ef = AranFileDefine(method="AES-GCM", block_size=32, key=b"py-empty-secret", storage_path=pool_dir)
+                ef.save_file(empty_manifest)
+                with open(empty_manifest, "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+                self.assertEqual(meta["size"], 0)
+                self.assertEqual(len(meta["block_list"]), 1)
+                self.assertTrue(meta["block_list"][0].endswith(",0"))
+
+                ef_read = AranFileDefine(storage_path=pool_dir)
+                ef_read.load_file(empty_manifest, key=b"py-empty-secret")
+                self.assertEqual(ef_read.size, 0)
+                self.assertEqual(ef_read.read(), b"")
+            finally:
+                engine.storage_path = old_storage
+
+    def test_block_sources_local_http_and_fallback(self):
+        import http.server
+        import threading
+        from aran_core import FallbackBlockSource, HttpBlockSource, LocalBlockStore
+
+        with tempfile.TemporaryDirectory() as remote_dir, tempfile.TemporaryDirectory() as local_dir:
+            key = b"http-fallback-secret"
+            payload = b"Aran Python HTTP & Fallback BlockSource payload!" * 5
+            remote_store = LocalBlockStore(remote_dir)
+            local_store = LocalBlockStore(local_dir)
+            manifest_path = os.path.join(remote_dir, "item.bin.Aran")
+
+            wf = AranFileDefine(method="AES-GCM-DET", block_size=64, key=key, block_source=remote_store)
+            wf.write(payload)
+            wf.save_file(manifest_path)
+
+            class PoolHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    h = self.path.rsplit("/", 1)[-1]
+                    data = remote_store.fetch(h)
+                    if data is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def log_message(self, format, *args):
+                    pass
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PoolHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                http_src = HttpBlockSource.from_manifest_url(f"http://127.0.0.1:{port}/files/item.bin.Aran", timeout=5.0)
+                # Corrupt one local copy in local_store to ensure FallbackBlockSource skips corrupt copy and recovers from HTTP
+                with open(manifest_path, "r", encoding="utf-8") as fh:
+                    first_hash = json.load(fh)["block_list"][0].split(",")[0]
+                with open(os.path.join(local_dir, first_hash), "wb") as bf:
+                    bf.write(b"corrupt")
+
+                fallback = FallbackBlockSource([local_store, http_src])
+                rf = AranFileDefine(block_source=fallback)
+                rf.load_file(manifest_path, key=key)
+                self.assertEqual(rf.read(), payload)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSourcesAndSave(unittest.TestCase):
+    def test_fallback_block_source_put_and_save_not_implemented(self):
+        from aran_core import (
+            AranFileDefine,
+            BlockMissingError,
+            BlockSource,
+            FallbackBlockSource,
+            LocalBlockStore,
+        )
+
+        class ReadOnlySource(BlockSource):
+            def fetch(self, block_hash):
+                return None
+
+        ro_fb = FallbackBlockSource([ReadOnlySource()])
+        fake_hash = "A" * 40
+        with self.assertRaises(NotImplementedError):
+            ro_fb.put(fake_hash, b"cipher")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ro_file = AranFileDefine(
+                method="AES-GCM-DET",
+                block_size=64,
+                key=b"readonly-test-key",
+                block_source=ro_fb,
+            )
+            ro_file.write(b"should not hit disk fallback")
+            with self.assertRaises(NotImplementedError):
+                ro_file.save_file(os.path.join(tmp, "ro.Aran"))
+            self.assertEqual(os.listdir(tmp), [])
+
+            store = LocalBlockStore(tmp)
+            rw_fb = FallbackBlockSource([ReadOnlySource(), store])
+            manifest_path = os.path.join(tmp, "rw.Aran")
+            wf = AranFileDefine(
+                method="AES-GCM-DET",
+                block_size=64,
+                key=b"writable-test-key",
+                block_source=rw_fb,
+            )
+            wf.write(b"fallback-put-ok")
+            wf.save_file(manifest_path)
+
+            rf = AranFileDefine(key=b"writable-test-key", block_source=rw_fb)
+            rf.load_file(manifest_path)
+            self.assertEqual(rf.read(), b"fallback-put-ok")
+
+    def test_http_block_source_content_length_with_whitespace_rejected(self):
+        import socket
+        import threading
+        from aran_core import HttpBlockSource
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def serve_once():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    resp = (
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Length:  {engine.MAX_BLOCK_BYTES + 1} \r\n"
+                        f"Connection: close\r\n\r\n"
+                    ).encode("ascii")
+                    conn.sendall(resp)
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=serve_once, daemon=True)
+        t.start()
+        src = HttpBlockSource(f"http://127.0.0.1:{port}")
+        with self.assertRaises(ValueError):
+            src.fetch("B" * 40)
+        t.join(timeout=2)

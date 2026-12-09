@@ -116,8 +116,12 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 			return nil, err
 		}
 		ds, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-		if err != nil || ds < 0 || ds > m.BlockSize {
-			return nil, fmt.Errorf("invalid data_size in %q (must be 0..%d)", entry, m.BlockSize)
+		minDS := 0
+		if len(wire.BlockList) > 1 {
+			minDS = 1
+		}
+		if err != nil || ds < minDS || ds > m.BlockSize {
+			return nil, fmt.Errorf("invalid data_size in %q (must be %d..%d)", entry, minDS, m.BlockSize)
 		}
 		if i < lastIdx && ds != m.BlockSize {
 			return nil, fmt.Errorf("invalid interior block %d data_size %d != block_size %d", i, ds, m.BlockSize)

@@ -7,18 +7,25 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type memPool struct {
+	mu     sync.Mutex
 	blocks map[string][]byte
 }
 
 func newMemPool() *memPool { return &memPool{blocks: make(map[string][]byte)} }
 
 func (p *memPool) FetchBlock(_ context.Context, hash string) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	b, ok := p.blocks[strings.ToUpper(hash)]
 	if !ok {
 		return nil, io.EOF
@@ -27,10 +34,13 @@ func (p *memPool) FetchBlock(_ context.Context, hash string) ([]byte, error) {
 }
 
 func (p *memPool) CheckBlocks(_ context.Context, hashes []string) (map[string]bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	out := make(map[string]bool)
 	for _, h := range hashes {
-		if _, ok := p.blocks[strings.ToUpper(h)]; ok {
-			out[strings.ToUpper(h)] = true
+		u := strings.ToUpper(h)
+		if _, ok := p.blocks[u]; ok {
+			out[u] = true
 		}
 	}
 	return out, nil
@@ -40,7 +50,9 @@ func (p *memPool) UploadBlock(_ context.Context, ct []byte) (string, error) {
 	h := BlockHash(ct)
 	cp := make([]byte, len(ct))
 	copy(cp, ct)
+	p.mu.Lock()
 	p.blocks[h] = cp
+	p.mu.Unlock()
 	return h, nil
 }
 
@@ -165,5 +177,156 @@ func TestEncryptStreamAndRandomAccessReader(t *testing.T) {
 	}
 	if !bytes.Equal(sub, data[900:2300]) {
 		t.Fatalf("range read mismatch")
+	}
+}
+
+func TestManifestZeroByteSentinelAndMultiBlockZeroRejection(t *testing.T) {
+	pool := newMemPool()
+	m, raw, err := EncryptStream(context.Background(), bytes.NewReader(nil), EncryptOptions{
+		Method:    "AES-GCM-DET",
+		BlockSize: 64,
+		Key:       []byte("zero-byte-key"),
+	}, pool)
+	if err != nil {
+		t.Fatalf("EncryptStream empty: %v", err)
+	}
+	if len(m.BlockList) != 1 || m.BlockList[0].DataSize != 0 || m.Size != 0 {
+		t.Fatalf("unexpected zero sentinel manifest: %+v", m)
+	}
+	parsed, err := ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseManifest zero sentinel: %v", err)
+	}
+	r := NewReader(context.Background(), parsed, []byte("zero-byte-key"), pool, 0)
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("read zero sentinel: len=%d err=%v", len(got), err)
+	}
+
+	h1 := strings.Repeat("A", 40)
+	h2 := strings.Repeat("B", 40)
+	badTrailing := fmt.Sprintf(`{"block_list":["%s,16","%s,0"],"block_size":16,"method":"AES-GCM","size":16}`, h1, h2)
+	if _, err := ParseManifest([]byte(badTrailing)); err == nil {
+		t.Fatalf("expected multi-block trailing data_size=0 to be rejected")
+	}
+	badLeading := fmt.Sprintf(`{"block_list":["%s,0","%s,16"],"block_size":16,"method":"AES-GCM","size":16}`, h1, h2)
+	if _, err := ParseManifest([]byte(badLeading)); err == nil {
+		t.Fatalf("expected multi-block leading data_size=0 to be rejected")
+	}
+}
+
+type trackingUploader struct {
+	pool         *memPool
+	checkCalls   atomic.Int32
+	uploadCalls  atomic.Int32
+	inFlight     atomic.Int32
+	maxInFlight  atomic.Int32
+	uploadDelay  time.Duration
+}
+
+func (u *trackingUploader) CheckBlocks(ctx context.Context, hashes []string) (map[string]bool, error) {
+	u.checkCalls.Add(1)
+	return u.pool.CheckBlocks(ctx, hashes)
+}
+
+func (u *trackingUploader) UploadBlock(ctx context.Context, ct []byte) (string, error) {
+	cur := u.inFlight.Add(1)
+	for {
+		prev := u.maxInFlight.Load()
+		if cur <= prev || u.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer u.inFlight.Add(-1)
+	u.uploadCalls.Add(1)
+	if u.uploadDelay > 0 {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(u.uploadDelay):
+		}
+	}
+	return u.pool.UploadBlock(ctx, ct)
+}
+
+func TestEncryptStreamBatchedDedupConcurrencyAndValidation(t *testing.T) {
+	pool := newMemPool()
+	u := &trackingUploader{pool: pool, uploadDelay: 15 * time.Millisecond}
+
+	// 6 identical full blocks -> intra-batch dedup should issue 1 CheckBlocks call and 1 UploadBlock call!
+	block := bytes.Repeat([]byte("A"), 64)
+	payload := bytes.Repeat(block, 6)
+	m, _, err := EncryptStream(context.Background(), bytes.NewReader(payload), EncryptOptions{
+		Method:      "AES-GCM-DET",
+		BlockSize:   64,
+		Key:         []byte("batch-dedup-key"),
+		Concurrency: 4,
+	}, u)
+	if err != nil {
+		t.Fatalf("EncryptStream dedup: %v", err)
+	}
+	if len(m.BlockList) != 6 {
+		t.Fatalf("expected 6 blocks, got %d", len(m.BlockList))
+	}
+	if u.checkCalls.Load() != 1 {
+		t.Fatalf("expected 1 batched CheckBlocks call, got %d", u.checkCalls.Load())
+	}
+	if u.uploadCalls.Load() != 1 {
+		t.Fatalf("expected 1 deduplicated UploadBlock call, got %d", u.uploadCalls.Load())
+	}
+
+	// Distinct blocks -> parallel uploads should reach > 1 inFlight
+	u2 := &trackingUploader{pool: newMemPool(), uploadDelay: 25 * time.Millisecond}
+	var distinct bytes.Buffer
+	for i := 0; i < 8; i++ {
+		distinct.Write(bytes.Repeat([]byte{byte('0' + i)}, 64))
+	}
+	m2, raw2, err := EncryptStream(context.Background(), bytes.NewReader(distinct.Bytes()), EncryptOptions{
+		Method:      "AES-GCM-DET",
+		BlockSize:   64,
+		Key:         []byte("batch-parallel-key"),
+		Concurrency: 4,
+	}, u2)
+	if err != nil {
+		t.Fatalf("EncryptStream parallel: %v", err)
+	}
+	if u2.checkCalls.Load() != 1 || u2.uploadCalls.Load() != 8 {
+		t.Fatalf("expected 1 check & 8 uploads, got check=%d upload=%d", u2.checkCalls.Load(), u2.uploadCalls.Load())
+	}
+	if u2.maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent uploads >= 2, got %d", u2.maxInFlight.Load())
+	}
+	parsed2, err := ParseManifest(raw2)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	r2 := NewReader(context.Background(), parsed2, []byte("batch-parallel-key"), u2.pool, 2)
+	defer r2.Close()
+	got2, err := io.ReadAll(r2)
+	if err != nil || !bytes.Equal(got2, distinct.Bytes()) || len(m2.BlockList) != 8 {
+		t.Fatalf("roundtrip mismatch: err=%v len=%d", err, len(got2))
+	}
+
+	// Context cancellation
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := EncryptStream(ctx, bytes.NewReader(distinct.Bytes()), EncryptOptions{
+		Method:    "AES-GCM-DET",
+		BlockSize: 64,
+		Key:       []byte("cancel-key"),
+	}, u2); err == nil {
+		t.Fatalf("expected context cancellation error")
+	}
+
+	// Mutually exclusive wrap options rejected
+	if _, _, err := EncryptStream(context.Background(), bytes.NewReader(block), EncryptOptions{
+		Method:        "AES-GCM",
+		BlockSize:     64,
+		Key:           []byte("k"),
+		EmbedPlainKey: true,
+		WrapPassword:  []byte("pw"),
+	}, nil); err == nil {
+		t.Fatalf("expected mutually exclusive embedding options error")
 	}
 }

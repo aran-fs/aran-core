@@ -1,0 +1,55 @@
+name: Publish JS/TS SDK to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches js-sdk/package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(node -p "require('./js-sdk/package.json').version")"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "Tag version ($tag_version) does not match js-sdk/package.json ($pkg_version)" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Run JS/TS SDK test suite
+        working-directory: js-sdk
+        run: npm test
+
+      - name: Check if version is already published on npm
+        id: check
+        working-directory: js-sdk
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if npm view "@aran-fs/core@${VERSION}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "@aran-fs/core@${VERSION} is already published on npm; skipping."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish @aran-fs/core to npm (OIDC Trusted Publisher / provenance)
+        if: steps.check.outputs.published != 'true'
+        working-directory: js-sdk
+        run: npm publish --provenance --access public

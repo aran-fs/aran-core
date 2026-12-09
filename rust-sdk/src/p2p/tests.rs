@@ -273,7 +273,9 @@ async fn fake_peer_with_id(block: Vec<u8>, behaviour: Behaviour, id: [u8; 16]) -
     // whole-block read per request rather than the client.
     let mut served = block;
     if behaviour == Behaviour::Corrupt {
-        served[0] ^= 0xFF;
+        for chunk in served.chunks_mut(FRAGMENT_BYTES) {
+            chunk[0] ^= 0xFF;
+        }
     }
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];

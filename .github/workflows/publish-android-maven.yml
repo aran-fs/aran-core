@@ -113,5 +113,5 @@ jobs:
           else
             gh release create "${TAG}" "${AAR_SRC}" \
               --title "${TAG}" \
-              --notes "Aran Core ${TAG} (Go packages + Rust crate + Android SDK \`org.fos.aran:aran:${VERSION}\`)."
+              --notes "Aran Core ${TAG} (Go packages + Rust crate + Android SDK \`org.fos.aran:aran:${VERSION}\` + Python \`aran-core\` + JS/TS \`@aran-fs/core\`)."
           fi

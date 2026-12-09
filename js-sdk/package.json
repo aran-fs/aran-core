@@ -1,6 +1,6 @@
 {
   "name": "@aran-fs/core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-dependency JavaScript/TypeScript SDK for the Aran (.Aran) encrypted block-storage format (AES-GCM, AES-GCM-DET, AES-CBC, PBKDF2 & FIPS 203 ML-KEM key_wrap).",
   "license": "MIT",
   "main": "./index.cjs",
@@ -33,7 +33,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node test/aes.test.mjs && node test/keywrap.test.mjs && node test/normalize.test.mjs && node test/encrypt.test.mjs"
+    "test": "node test/aes.test.mjs && node test/keywrap.test.mjs && node test/normalize.test.mjs && node test/encrypt.test.mjs && node test/vectors.test.mjs"
   },
   "engines": {
     "node": ">=18"

@@ -158,11 +158,13 @@ The block key `K` and the wrapping secret (password `P` or ML-KEM keypair) are *
 ```
 1. explicit key from the caller  (?key= / --key / load_file(key=) / config `key`)  → use it
 2. else manifest.key   (plaintext)                                                 → use it
-3. else manifest.key_wrap  → unwrap with the password (?pass= / --password / config); error if missing/wrong
+3. else manifest.key_wrap  → unwrap with password (`?pass=` / `--password` / `--password-file` / `ARAN_PASSWORD` / config) or, when `key_wrap.kem` is set, out-of-band ML-KEM decapsulation key (`--kem-private-key` / `--kem-private-key-file` / `ARAN_KEM_PRIVATE_KEY` / `kemPrivateKey`); error if missing/wrong
 4. else                                                                             → default key "Yes,We_Loving_U."
 ```
 
-Password input channels: `?pass=` (extension / web / Cloudflare Worker links; the Worker also reads an `ARAN_PASSWORD` secret), `--password` (aran-server, winfsp-drive), the `password` directive/option (caddy-aran, rclone-aran), and `load_file(password=)` / `save_file(password=)` (Python).
+Secret input channels:
+- **Passwords**: `?pass=` (extension / web / Cloudflare Worker links; the Worker also reads `ARAN_PASSWORD`), `--password` / `--password-file` / `ARAN_PASSWORD` (`aran-cli`), `password` directive/option (server/rclone), and `load_file(password=)` / `save_file(password=)` (Python).
+- **ML-KEM decapsulation seeds (64-byte FIPS 203 seed)**: MUST be supplied out-of-band (`--kem-private-key` / `--kem-private-key-file` / `ARAN_KEM_PRIVATE_KEY` in `aran-cli`, `kemPrivateKey` in `js-sdk` `createReader()`, `password=` / `aran_credentials` in Python/Rust/Android SDKs). Reusable ML-KEM private seeds MUST NEVER be accepted via URL `?pass=` query parameters.
 
 **Backward compatibility.** A manifest with neither field behaves exactly as before. Readers that predate these fields ignore them (unknown keys) and use their configured key.
 
@@ -219,7 +221,7 @@ Given a block's raw plaintext `P` (`0 < len(P) ≤ block_size`):
 2. Otherwise `P' = P`.
 3. **AES and BLOWFISH add no PKCS#7 / PKCS#5 padding.** SM4 framing depends on the implementation (§4.5); RSA adds PKCS#1 v1.5 encoding (§4.6). The true length `len(P)` is recorded as the entry's `data_size`; the reader handles the cipher framing, then slices to `data_size`, discarding the random tail.
 
-`block_size` MUST be a positive multiple of 16 for AES and 8 for BLOWFISH. `AES-GCM` and `AES-GCM-DET` accept any positive `block_size` (ciphertext adds 28 bytes of nonce + tag overhead, so `block_size + 28` MUST fit within any SDK/server block size limit). SM4 alignment depends on framing (§4.5): the existing Go raw-ECB implementation requires a multiple of 16, while Python and Android PKCS#7-framed SM4 accept any positive `block_size`, including unaligned sizes. The default `4194304` satisfies all these alignment requirements. Empty input (`len(P) == 0`) produces **no block** and no entry.
+`block_size` MUST be a positive multiple of 16 for AES and 8 for BLOWFISH. `AES-GCM` and `AES-GCM-DET` accept any positive `block_size` (ciphertext adds 28 bytes of nonce + tag overhead, so `block_size + 28` MUST fit within any SDK/server block size limit). SM4 alignment depends on framing (§4.5): raw-ECB framing requires a multiple of 16, while PKCS#7-framed SM4 accepts any positive `block_size` (Python, Go, Rust, and Android all support dual-framing on read). The default `4194304` satisfies all these alignment requirements. Empty input (`len(P) == 0`) produces a single zero-data sentinel block (§6).
 
 > Interop note: because padding is random, two encryptions of the *same* short plaintext yield *different* ciphertext (hence different hashes). Except for randomized RSA, dedup works block-for-block on full, identical blocks with the same cipher framing; it does not attempt to dedup differently-padded tails.
 
@@ -250,16 +252,16 @@ After default-key substitution (§4.2), keys shorter than 4 bytes are repeated/t
 
 ### 4.5 `SM4` — SM4 ECB
 
-Key = repeat/truncate to **16** bytes. Engine-only. Two existing ECB framings must be distinguished; their ciphertext is **not byte-identical**:
+Key = repeat/truncate to **16** bytes. Engine-only. Two historical ECB framings must be distinguished; their ciphertext is **not byte-identical**:
 
-- **Python reference with gmssl 3.2.2:** `CryptSM4()` defaults to PKCS#7. After the random fill to `B = block_size`, it appends PKCS#7 padding and encrypts. Ciphertext length is `16 * (floor(B / 16) + 1)`, so aligned `B` produces **B + 16** bytes, including a full padding block. Decryption removes PKCS#7 before slicing to `data_size`.
-- **Existing Go implementation:** `encryptSM4ECB` encrypts the random-filled `P'` directly, without PKCS#7. For aligned `B`, ciphertext length is **B**. `decryptSM4ECB` decrypts raw ECB and slices to `data_size`.
+- **PKCS#7 framing (gmssl 3.2.2 reference):** After random fill to `B = block_size`, appends PKCS#7 padding and encrypts. Ciphertext length is `16 * (floor(B / 16) + 1)`, so aligned `B` produces **B + 16** bytes, including a full padding block. Decryption removes PKCS#7 before slicing to `data_size`.
+- **Raw ECB framing:** Encrypts the random-filled `P'` directly without PKCS#7. For aligned `B`, ciphertext length is **B**. Decryption decrypts raw ECB and slices to `data_size`.
 
-For aligned `B`, a reader supporting both framings MUST distinguish them by ciphertext length relative to the manifest's `block_size`: `B` is raw ECB, `B + 16` is PKCS#7-framed ECB. It MUST NOT infer padding from the trailing plaintext bytes of a raw block, which may legitimately resemble PKCS#7. These are existing implementation behaviors, not separate manifest method names or a new protocol version. The current Python reader unconditionally applies gmssl unpadding and can truncate real data from Go raw blocks; it is not a safe reader for both framings.
+For aligned `B`, conformant readers (now implemented across Python, Go, Rust, and Android SDKs) MUST distinguish the two framings strictly by ciphertext length relative to the manifest's `block_size`: `B` is raw ECB, while `B + 16` (or `16 * (floor(B / 16) + 1)`) is PKCS#7-framed ECB. Readers MUST NOT infer PKCS#7 padding from the trailing plaintext bytes of a raw block, which may legitimately resemble PKCS#7. These are interchangeable framings, not separate manifest method names or a new protocol version.
 
 ### 4.6 `RSA` — RSA PKCS#1 v1.5, chunked
 
-The `key` is a PEM-encoded RSA key (public for encrypt, private for decrypt). If the default placeholder key is supplied, the engine substitutes an embedded sample keypair (see `main.py` / `caddy-aran/aran/encrypt.go`). With `k = byteSize(n)` and `B = block_size`, `P'` is split into chunks of at most `k - 11` bytes (PKCS#1 v1.5 overhead), each encrypted independently and concatenated; decryption chunks by `k`. Ciphertext length is `ceil(B / (k - 11)) * k`, not `block_size`. PKCS#1 v1.5 encryption is randomized even for full blocks, so repeated encryption need not produce identical ciphertext or hashes. Interop requires successful cross-decryption, not ciphertext equality. Engine-only, rarely used.
+The `key` is a PEM-encoded RSA key (public for encrypt, private for decrypt). If the default placeholder key is supplied, the engine substitutes an embedded sample keypair (see [`python-sdk/aran_core/engine.py`](../python-sdk/aran_core/engine.py) / [`aran/crypto.go`](../aran/crypto.go)). With `k = byteSize(n)` and `B = block_size`, `P'` is split into chunks of at most `k - 11` bytes (PKCS#1 v1.5 overhead), each encrypted independently and concatenated; decryption chunks by `k`. Ciphertext length is `ceil(B / (k - 11)) * k`, not `block_size`. PKCS#1 v1.5 encryption is randomized even for full blocks, so repeated encryption need not produce identical ciphertext or hashes. Interop requires successful cross-decryption, not ciphertext equality. Engine-only, rarely used.
 
 ### 4.7 `NONE` — passthrough
 
@@ -351,12 +353,12 @@ Fetch/decrypt only blocks `start_block … end_block`, and slice the first and l
 
 ## 6. Edge cases & invariants
 
-- **Empty file** (`size == 0`): Historically, writers emitted either an empty `block_list: []` (Python) or a single zero-data sentinel block `["<HASH>,0"]` (Go WebDAV `EncryptStream`, so WebDAV `PUT` of an empty file produces a valid manifest with 1 encrypted padding block and `size: 0`). Readers that accept zero-byte files SHOULD recognize a single-entry `["<HASH>,0"]` with `size == 0` as a valid 0-byte file, and treat multi-block entries with `data_size == 0` as invalid. Avoid relying on empty `block_list: []` across interoperable archives.
+- **Empty file** (`size == 0`): All five SDKs (Go, Rust, Android, Python, and JS/TS) emit the canonical single zero-data sentinel block `["<HASH>,0"]` with `size: 0` (1 encrypted random-padding block of `data_size: 0`). Readers accept a single-entry `["<HASH>,0"]` with `size == 0` as a valid 0-byte file, and reject multi-block entries containing `data_size == 0` as well as empty `block_list: []`.
 - **ML-KEM constant-time note**: Go (`crypto/mlkem`) and Android (BouncyCastle FIPS 203) use vetted native/library backends. The zero-dependency pure-Rust, pure-Python, and pure-JS ML-KEM modules in `aran-core` are portable reference implementations without constant-time execution guarantees; for multi-tenant servers repeatedly decapsulating with a long-lived seed, use a vetted constant-time backend.
-- **Exact multiple of `block_size`**: no short final block; every `data_size == block_size`; no random fill is needed. Python SM4 still adds PKCS#7 padding, and RSA still applies randomized PKCS#1 v1.5 encoding.
+- **Exact multiple of `block_size`**: no short final block; every `data_size == block_size`; no random fill is needed. PKCS#7 SM4 still adds a full padding block, and RSA still applies randomized PKCS#1 v1.5 encoding.
 - **`size` vs Σ`data_size`**: they are equal for files written by the reference engine. Readers that see an explicit `size` SHOULD honor it; otherwise fall back to the sum.
 - **Uppercase hashes**: hashes are compared case-insensitively on fetch but written uppercase. Emit uppercase to match existing pools and avoid duplicate blocks under different casings.
-- **Determinism**: with a fixed key/method/block_size and the same cipher framing, *full* `AES`, `AES-GCM-DET`, `BLOWFISH`, `SM4`, and `NONE` blocks are deterministic (same plaintext ⇒ same ciphertext ⇒ same hash), enabling cross-file dedup. Random-filled tails, all `AES-GCM` blocks, and all `RSA` encryptions are non-deterministic. Python and Go SM4 use different framing (§4.5).
+- **Determinism**: with a fixed key/method/block_size and the same cipher framing, *full* `AES`, `AES-GCM-DET`, `BLOWFISH`, `SM4`, and `NONE` blocks are deterministic (same plaintext ⇒ same ciphertext ⇒ same hash), enabling cross-file dedup. Random-filled tails, all `AES-GCM` blocks, and all `RSA` encryptions are non-deterministic. SM4 raw vs PKCS#7 framing produces different ciphertext lengths (§4.5).
 
 ---
 
@@ -364,9 +366,9 @@ Fetch/decrypt only blocks `start_block … end_block`, and slice the first and l
 
 A conformant implementation MUST, for `method = "AES"` and any given key:
 
-1. Produce ciphertext blocks byte-identical to `main.py` for the same plaintext + `block_size` + key on **full** blocks (the padded tail differs only in its random suffix, which is sliced off on read).
+1. Produce ciphertext blocks byte-identical to the reference engine ([`python-sdk/aran_core/engine.py`](../python-sdk/aran_core/engine.py)) for the same plaintext + `block_size` + key on **full** blocks (the padded tail differs only in its random suffix, which is sliced off on read).
 2. Name blocks by the uppercase SHA-1 hex of the ciphertext.
-3. Write/parse the manifest schema in §2, treating `key` / `key_wrap` (§2.5) as optional: when present, honour the effective-key precedence and reproduce the PBKDF2-SHA256 + AES-256-GCM wrap byte-for-byte (verify against the canonical vector in §2.5); when absent, resolve to the default key.
+3. Write/parse the manifest schema in §2, treating `key` / `key_wrap` (§2.5) as optional: when present, honour the effective-key precedence and reproduce the PBKDF2-SHA256 / ML-KEM AES-256-GCM wrap byte-for-byte (verify against [`canonical-vectors.json`](canonical-vectors.json)); when absent, resolve to the default key.
 4. Reconstruct the exact original plaintext via §5.2.
 
 Existing implementations to cross-check against (shared fixture: [`canonical-vectors.json`](canonical-vectors.json)):
@@ -379,7 +381,7 @@ Existing implementations to cross-check against (shared fixture: [`canonical-vec
 | Python (reference) | [`python-sdk/aran_core/engine.py`](../python-sdk/aran_core/engine.py) | Read + write, all 7 ciphers (SM4 dual-frame), pure-Python ML-KEM, UDP P2P |
 | JavaScript / TypeScript | [`js-sdk/`](../js-sdk/) | Zero-dependency Node 18+ & browser ESM/CJS (`AES`, `AES-GCM`, `AES-GCM-DET`, `NONE`), password & pure-JS ML-KEM `key_wrap` |
 
-Test vectors: [`chrome-extension/lib/aes.test.mjs`](chrome-extension/lib/aes.test.mjs) checks the JS AES against the FIPS-197 AES-256 known-answer vector **and** the engine's own output; the Go `aran` package tests and `chrome-extension/aran-core.itest.mjs` cross-check decrypted blocks against server-computed hashes.
+Test vectors: [`canonical-vectors.json`](canonical-vectors.json) and [`js-sdk/test/aes.test.mjs`](../js-sdk/test/aes.test.mjs) check the AES, `AES-GCM-DET`, PBKDF2 `key_wrap`, and ML-KEM known-answer vectors across all five SDK test suites (`go test ./...`, `cargo test`, `./gradlew :aran:testDebugUnitTest`, `pytest -v`, and `npm test`).
 
 ---
 

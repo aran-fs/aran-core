@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 )
 
 // BlockUploader uploads encrypted ciphertext blocks to a backing BlockServer / pool.
@@ -24,11 +25,36 @@ type EncryptOptions struct {
 	WrapPassword     []byte // if non-empty, wraps Key in manifest.key_wrap (PBKDF2-SHA256)
 	WrapKEMPublicKey []byte // if non-empty, wraps Key in manifest.key_wrap (FIPS 203 ML-KEM)
 	WrapKEM          string // "ml-kem-768" (default) or "ml-kem-1024"
+	Concurrency      int    // concurrent block uploads per batch (default 4, max 16)
+}
+
+type pendingBlock struct {
+	hash     string
+	dataSize int
+	ct       []byte
 }
 
 // EncryptStream reads plaintext from src, splits into block_size chunks, encrypts each chunk,
-// deduplicates against uploader (if provided), uploads missing blocks, and returns the Manifest + canonical JSON.
+// deduplicates against uploader in batches (if provided), uploads missing blocks concurrently,
+// and returns the Manifest + canonical JSON.
 func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uploader BlockUploader) (*Manifest, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	embedModes := 0
+	if len(opts.WrapKEMPublicKey) > 0 {
+		embedModes++
+	}
+	if len(opts.WrapPassword) > 0 {
+		embedModes++
+	}
+	if opts.EmbedPlainKey {
+		embedModes++
+	}
+	if embedModes > 1 {
+		return nil, nil, errors.New("EmbedPlainKey, WrapPassword, and WrapKEMPublicKey are mutually exclusive")
+	}
+
 	method := strings.ToUpper(strings.TrimSpace(opts.Method))
 	if method == "" {
 		method = "AES"
@@ -53,53 +79,77 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 		}
 	}
 
+	concurrency := opts.Concurrency
+	if concurrency <= 0 {
+		concurrency = 4
+	} else if concurrency > 16 {
+		concurrency = 16
+	}
+	batchCap := (32 << 20) / blockSize
+	if batchCap > concurrency*2 {
+		batchCap = concurrency * 2
+	}
+	if batchCap < 1 {
+		batchCap = 1
+	}
+
 	buf := make([]byte, blockSize)
 	var entries []BlockEntry
 	var totalSize int64
+	seenUploaded := make(map[string]bool)
+	eof := false
 
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+	for !eof {
+		batch := make([]pendingBlock, 0, batchCap)
+		for len(batch) < batchCap {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			n, err := io.ReadFull(src, buf)
+			if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, nil, fmt.Errorf("read input: %w", err)
+			}
+			if n == 0 {
+				eof = true
+				break
+			}
+			if len(entries)+len(batch) >= MaxEntries {
+				return nil, nil, fmt.Errorf("block count exceeds maximum (%d)", MaxEntries)
+			}
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+
+			ct, hash, encErr := EncryptBlock(chunk, method, key, blockSize)
+			if encErr != nil {
+				return nil, nil, fmt.Errorf("encrypt block %d: %w", len(entries)+len(batch), encErr)
+			}
+			batch = append(batch, pendingBlock{
+				hash:     strings.ToUpper(hash),
+				dataSize: n,
+				ct:       ct,
+			})
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				eof = true
+				break
+			}
 		}
-		n, err := io.ReadFull(src, buf)
-		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, nil, fmt.Errorf("read input: %w", err)
-		}
-		if n == 0 {
+
+		if len(batch) == 0 {
 			break
-		}
-		chunk := make([]byte, n)
-		copy(chunk, buf[:n])
-
-		ct, hash, encErr := EncryptBlock(chunk, method, key, blockSize)
-		if encErr != nil {
-			return nil, nil, fmt.Errorf("encrypt block %d: %w", len(entries), encErr)
 		}
 
 		if uploader != nil {
-			exists := false
-			if owned, chkErr := uploader.CheckBlocks(ctx, []string{hash}); chkErr == nil && owned[hash] {
-				exists = true
-			}
-			if !exists {
-				gotHash, upErr := uploader.UploadBlock(ctx, ct)
-				if upErr != nil {
-					return nil, nil, fmt.Errorf("upload block %s: %w", hash, upErr)
-				}
-				if gotHash != "" && !strings.EqualFold(gotHash, hash) {
-					return nil, nil, fmt.Errorf("uploader returned mismatched hash %s != %s", gotHash, hash)
-				}
+			if err := uploadBatch(ctx, uploader, batch, seenUploaded, concurrency); err != nil {
+				return nil, nil, err
 			}
 		}
 
-		entries = append(entries, BlockEntry{
-			Hash:     hash,
-			DataSize: n,
-		})
-		totalSize += int64(n)
-
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			break
+		for _, b := range batch {
+			entries = append(entries, BlockEntry{
+				Hash:     b.hash,
+				DataSize: b.dataSize,
+			})
+			totalSize += int64(b.dataSize)
 		}
 	}
 
@@ -111,9 +161,20 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 		if err != nil {
 			return nil, nil, err
 		}
+		hash = strings.ToUpper(hash)
 		if uploader != nil {
-			if _, err := uploader.UploadBlock(ctx, ct); err != nil {
-				return nil, nil, fmt.Errorf("upload empty sentinel block: %w", err)
+			exists := false
+			if owned, chkErr := uploader.CheckBlocks(ctx, []string{hash}); chkErr == nil && owned[hash] {
+				exists = true
+			}
+			if !exists {
+				gotHash, err := uploader.UploadBlock(ctx, ct)
+				if err != nil {
+					return nil, nil, fmt.Errorf("upload empty sentinel block: %w", err)
+				}
+				if gotHash != "" && !strings.EqualFold(gotHash, hash) {
+					return nil, nil, fmt.Errorf("uploader returned mismatched hash %s != %s", gotHash, hash)
+				}
 			}
 		}
 		entries = append(entries, BlockEntry{Hash: hash, DataSize: 0})
@@ -147,4 +208,107 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 		return nil, nil, err
 	}
 	return m, raw, nil
+}
+
+func uploadBatch(ctx context.Context, uploader BlockUploader, batch []pendingBlock, seenUploaded map[string]bool, concurrency int) error {
+	toCheck := make([]string, 0, len(batch))
+	uniqueCT := make(map[string][]byte, len(batch))
+	for _, b := range batch {
+		if seenUploaded[b.hash] {
+			continue
+		}
+		if _, dup := uniqueCT[b.hash]; !dup {
+			uniqueCT[b.hash] = b.ct
+			toCheck = append(toCheck, b.hash)
+		}
+	}
+	if len(toCheck) == 0 {
+		return nil
+	}
+
+	var owned map[string]bool
+	if checked, err := uploader.CheckBlocks(ctx, toCheck); err == nil {
+		owned = checked
+	}
+
+	var missing []pendingBlock
+	for _, h := range toCheck {
+		if owned != nil && (owned[h] || owned[strings.ToLower(h)]) {
+			seenUploaded[h] = true
+			continue
+		}
+		missing = append(missing, pendingBlock{hash: h, ct: uniqueCT[h]})
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	workers := concurrency
+	if workers > len(missing) {
+		workers = len(missing)
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var firstErr error
+
+	for _, item := range missing {
+		select {
+		case <-subCtx.Done():
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = subCtx.Err()
+			}
+			errMu.Unlock()
+			goto waitDone
+		case sem <- struct{}{}:
+		}
+
+		wg.Add(1)
+		go func(b pendingBlock) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			if err := subCtx.Err(); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			gotHash, upErr := uploader.UploadBlock(subCtx, b.ct)
+			if upErr != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("upload block %s: %w", b.hash, upErr)
+					cancel()
+				}
+				errMu.Unlock()
+				return
+			}
+			if gotHash != "" && !strings.EqualFold(gotHash, b.hash) {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("uploader returned mismatched hash %s != %s", gotHash, b.hash)
+					cancel()
+				}
+				errMu.Unlock()
+				return
+			}
+		}(item)
+	}
+
+waitDone:
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	for _, item := range missing {
+		seenUploaded[item.hash] = true
+	}
+	return nil
 }

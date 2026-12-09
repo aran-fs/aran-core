@@ -28,9 +28,10 @@ class AranManifest internal constructor(
         formatCheck(entries.isNotEmpty() && entries.size <= AranLimits.MAX_ENTRIES, "Empty or excessive block_list")
         formatCheck(embeddedKey == null || keyWrap == null, "key and key_wrap are mutually exclusive")
         formatCheck(embeddedKey == null || encodeUtf8(embeddedKey).size <= AranLimits.MAX_KEY_BYTES, "Embedded key exceeds limit")
+        val minDataSize = if (entries.size == 1) 0 else 1
         for ((index, entry) in entries.withIndex()) {
             normalizedHash(entry.hash)
-            formatCheck(entry.dataSize in 1..blockSize, "Invalid data_size")
+            formatCheck(entry.dataSize in minDataSize..blockSize, "Invalid data_size")
             formatCheck(index == entries.lastIndex || entry.dataSize == blockSize, "Short middle block")
         }
         val available = entries.sumOf { it.dataSize.toLong() }

@@ -2,13 +2,17 @@
 
 Native Kotlin library for reading and writing the shared `.Aran` format.
 The `:aran` module produces an AAR, not an app. It supports local block pools,
-HTTP and native UDP P2P reads, and ordered block-source fallback. AES remains
-the default; other methods require explicit opt-in. There is no UI, Media3
-adapter, remote upload API, or `aran://` URL helper.
+HTTP and native UDP P2P reads, ordered block-source fallback, authenticated
+`AES-GCM` / `AES-GCM-DET` block ciphers, and FIPS 203 `ML-KEM-768` /
+`ML-KEM-1024` post-quantum `key_wrap` via BouncyCastle. The default read policy
+allows `AES`, `AES-GCM`, and `AES-GCM-DET`; legacy non-AES methods require
+explicit opt-in. There is no UI, Media3 adapter, remote upload API, or
+`aran://` URL helper.
 
-This is an experimental format implementation, **not a secure vault**. File data
-isn't authenticated; the default cipher is fixed-IV AES-CBC. See
-[Format and key safety](#format-and-key-safety).
+> **Use `AES-GCM` or `AES-GCM-DET` with a secret key for confidentiality and
+> block authentication.** Legacy `AES` (fixed-IV CBC), `BLOWFISH`, `SM4`, and
+> `RSA` are unauthenticated legacy formats retained for compatibility. See
+> [Format and key safety](#format-and-key-safety).
 
 ## Requirements and integration
 
@@ -43,7 +47,7 @@ Then add the dependency in your app module `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("org.fos.aran:aran:0.1.3")
+    implementation("org.fos.aran:aran:0.2.0")
 }
 ```
 
@@ -207,11 +211,43 @@ transaction across all blocks: a failed write can leave unreferenced blocks.
 There is no automatic garbage collection, so don't remove shared blocks without
 checking every manifest that references them.
 
-### Opting into other methods
+### Using AES-GCM, ML-KEM, and opting into legacy methods
 
-Existing `AranWriteOptions` and no-options writers still write AES. Use
-`AranEncodingOptions` to choose a different method, and pass an explicit
-`AranReadOptions` policy when reading it. For example, on a worker thread:
+Existing `AranWriteOptions` and no-options writers still default to `AES` for
+backward compatibility. Use `AranEncodingOptions` with `AranMethod.AES_GCM` or
+`AranMethod.AES_GCM_DET` for authenticated encryption, and `AranMlKem` /
+`AranCredentials.forMlKemWrap` for post-quantum key wrapping:
+
+```kotlin
+import java.io.File
+import org.fos.aran.*
+
+fun pqcRoundTrip(directory: File, inputFile: File, outputFile: File) {
+    val store = LocalBlockStore(File(directory, "meta"))
+    val manifestFile = File(directory, "pqc.Aran")
+    val kp = AranMlKem.generateKeyPair(AranMlKemAlgorithm.ML_KEM_768)
+
+    // key = null with KeyEmbedding.WRAPPED auto-generates a fresh 32-byte random block key
+    val writeCreds = AranCredentials.forMlKemWrap(kp.encapsulationKey())
+    val writer = AranWriter(
+        store,
+        writeCreds,
+        AranEncodingOptions(AranMethod.AES_GCM_DET, AranLimits.DEFAULT_BLOCK_SIZE, KeyEmbedding.WRAPPED)
+    )
+    inputFile.inputStream().use { writer.write(it, manifestFile) }
+
+    // Default AranReadOptions() already allows AES, AES-GCM, and AES-GCM-DET
+    val reader = AranReader.openLocal(
+        manifestFile,
+        store,
+        AranCredentials.forMlKemUnwrap(kp.decapsulationSeed())
+    )
+    outputFile.outputStream().use { reader.copyTo(it) }
+}
+```
+
+To read or write legacy non-AES methods (`BLOWFISH`, `SM4`, `RSA`, `NONE`), pass
+an explicit `AranReadOptions` policy:
 
 ```kotlin
 import java.io.File
@@ -239,7 +275,7 @@ fun blowfishRoundTrip(
 with a broader policy doesn't bypass the reader's own default restriction:
 
 ```kotlin
-val policy = AranReadOptions(setOf(AranMethod.AES, AranMethod.SM4))
+val policy = AranReadOptions(setOf(AranMethod.AES, AranMethod.AES_GCM, AranMethod.AES_GCM_DET, AranMethod.SM4))
 val manifest = AranManifest.parse(json, readOptions = policy)
 val reader = AranReader(manifest, source, credentials, readOptions = policy)
 val localReader = AranReader.openLocal(manifestFile, source, credentials, readOptions = policy)
@@ -247,11 +283,12 @@ val httpReader = AranReader.openHttp(manifestUrl, credentials, readOptions = pol
 ```
 
 These are alternative entry points using caller-supplied JSON, sources, files,
-and URLs. Allow only the methods your app expects. Defaults accept **AES only**,
-including for HTTP reads. `NONE` must be opted into and means **no encryption**.
-Unknown method names always throw `AranFormatException`, even if all known methods
-are allowed. Non-AES files aren't compatible with the AES-only web/edge players
-or decrypted serving paths in caddy-aran and aran-server.
+and URLs. Allow only the methods your app expects. Defaults accept **`AES`,
+`AES-GCM`, and `AES-GCM-DET`**, including for HTTP reads. `NONE` must be opted
+into and means **no encryption**. Unknown method names always throw
+`AranFormatException`, even if all known methods are allowed. Non-AES/GCM
+legacy files aren't compatible with the web/edge players or decrypted serving
+paths in `caddy-aran` and `aran-server`.
 
 ## HTTP reads and local fallback
 
@@ -454,16 +491,18 @@ runtime-permission switches; the app's Android network policy still applies.
 
 ## Format and key safety
 
-This SDK rejects empty writes
-and empty block lists to stay within the portable cross-reader subset; it isn't
-a general implementation of every legacy manifest shape.
+Empty writes emit the canonical single zero-byte sentinel block (`["<HASH>,0"]`,
+`size: 0`), and readers accept single-entry zero-byte sentinels while rejecting
+empty `block_list: []` and multi-block `dataSize == 0` entries.
 
 All methods random-fill short plaintext to `blockSize` before their cipher
 framing, then readers slice to the manifest's `data_size`:
 
 | Method | Framing and key handling |
 | --- | --- |
-| `AES` (default) | AES-256-CBC, fixed IV, no PKCS#7. `blockSize` must be a multiple of 16. Key repeats/truncates to 32 bytes. |
+| `AES` (legacy default) | AES-256-CBC, fixed IV, no PKCS#7. `blockSize` must be a multiple of 16. Key repeats/truncates to 32 bytes. |
+| `AES-GCM` (AEAD) | AES-256-GCM with HKDF-SHA256 key (`aran-block-aes-gcm-v1`), fresh 12-byte CSPRNG nonce, 16-byte tag (`blockSize + 28` bytes). Any positive `blockSize`. |
+| `AES-GCM-DET` (AEAD dedup) | AES-256-GCM with HKDF-SHA256 enc/nonce keys and deterministic HMAC-SHA256 12-byte nonce (`blockSize + 28` bytes). Deduplicates identical full blocks. |
 | `BLOWFISH` | ECB, no extra padding; `blockSize` must be a multiple of 8. After default substitution, keys shorter than 4 bytes repeat/truncate to 56 bytes; 4 through 56 bytes stay unchanged; longer keys truncate to 56. |
 | `SM4` | ECB, key repeats/truncates to 16 bytes. Writes use Python-compatible PKCS#7 after random fill, with ciphertext length `16 * (floor(blockSize / 16) + 1)`. Reads also accept aligned Go raw ECB frames of exactly `blockSize` bytes. Framing is selected by exact ciphertext size, never by padding-like plaintext suffixes. |
 | `RSA` | Chunked PKCS#1 v1.5 with randomized ciphertext. For modulus size `k` bytes, ciphertext length is `ceil(blockSize / (k - 11)) * k`. Encryption and decryption normally use different keys; see below. |
@@ -479,35 +518,26 @@ a new private identity. RSA ciphertext hashes aren't reproducible even for full
 blocks; interop checks recovery, not hash equality.
 
 Reader key precedence is: explicit `AranCredentials.key`, then manifest `key`,
-then `key_wrap` unwrapped with the supplied password, then the test default
-`Yes,We_Loving_U.`. `null` means no explicit key. An empty `ByteArray` is an
-explicit override that bypasses embedded keys and wraps, but AES normalizes it
-to the default key. An empty embedded or unwrapped key also normalizes to default;
-RSA then selects its sample keypair, while `NONE` ignores the data key.
-A missing password for a selected wrap throws; it doesn't fall back to default.
+then `key_wrap` unwrapped with `AranCredentials.kemPrivateKey` (for ML-KEM wraps)
+or `password`, then the test default `Yes,We_Loving_U.`. `null` means no
+explicit key. An empty `ByteArray` is an explicit override that bypasses
+embedded keys and wraps, though `AES`/`AES-GCM`/`AES-GCM-DET` normalize it to
+the default key. A missing or wrong password/decapsulation seed throws
+`AranPasswordException`; it doesn't fall back to default.
 
-The writer uses the explicit key or default and offers three embedding choices:
+The writer offers three embedding choices:
 
 | `KeyEmbedding` | Behavior |
 | --- | --- |
 | `NONE` (default) | No key material in the manifest. Preserve the data key separately. |
 | `PLAIN` | Embeds a UTF-8 string as `key`; the key bytes must be valid UTF-8. Anyone with the manifest has the key. |
-| `WRAPPED` | Requires a password and embeds `key_wrap` using PBKDF2-HMAC-SHA256 and AES-256-GCM. Arbitrary key bytes are supported. |
+| `WRAPPED` | Requires a password or `AranCredentials.forMlKemWrap(...)` and embeds `key_wrap` using PBKDF2-HMAC-SHA256 + AES-256-GCM or FIPS 203 ML-KEM-768/1024 + HKDF-SHA256 + AES-256-GCM. When `credentials.key` is `null` (for non-RSA methods), `AranWriter` automatically generates a fresh 32-byte CSPRNG block key instead of wrapping the public default key. |
 
-Wrapping is meaningful only when the data key `K` is itself secret, for example
-an app-generated random 32-byte key. Supplying only a password with `WRAPPED`
-wraps the publicly known default key and doesn't make file data private. The
-password protects the wrap; it isn't used directly as the file-data key.
-Wrapping the sample RSA keypair likewise provides no file confidentiality, and
-wrapping a key for `NONE` doesn't encrypt its plaintext blocks. Writes use 200,000
-PBKDF2 iterations with a fresh salt and nonce.
-
-AES still uses the format's fixed IV, and BLOWFISH/SM4 use ECB. SHA-1 addresses the
-**ciphertext**, and size/hash checks run before decryption. These checks detect
-corruption against a trusted manifest, not malicious changes to that manifest.
-There is no file-data authentication: a wrong explicit or plaintext-embedded key
-can silently produce garbage with no error. GCM authenticates only the wrapped
-key, not file contents. Don't describe this format as secure encryption.
+For `AES-GCM` and `AES-GCM-DET`, every block carries an authenticated 128-bit GCM
+tag: wrong keys, tampered blocks, or non-matching ciphers fail authentication with
+`AranFormatException`. Legacy `AES` (fixed IV) and `BLOWFISH`/`SM4` (ECB) have no
+per-block authentication tag; use `AES-GCM` or `AES-GCM-DET` for confidentiality
+and integrity.
 
 ## Bounds and failures
 
@@ -525,23 +555,24 @@ The hard bounds in `AranLimits` are:
 | `DEFAULT_BLOCK_SIZE` | 4,194,304 bytes (4 MiB) |
 
 Both plaintext block size and stored ciphertext must fit 1 byte through 64 MiB,
-subject to the method's alignment. SM4 padding and RSA expansion can reduce the
-maximum writable plaintext block size; expanded sizes are checked before reading
-writer input or fetching blocks. A custom `BlockSource.fetch(hash, expectedSize)` must
-return exactly that **ciphertext** size, not assume it equals `blockSize` or has
-AES alignment. SM4 readers may try both padded and raw sizes, but don't reinterpret
-malformed padding after a hash-valid padded frame is fetched. PBKDF2 iteration
-counts must be positive. File sizes and offsets are `Long`; individual
-range lengths are bounded `Int` values, not whole-file allocation requests.
-Negative offsets or invalid range lengths throw `IllegalArgumentException`.
-Use `copyTo` for large exports. Memory still includes whole encrypted/decrypted
-blocks and, for `readRange`, the returned array; the limits aren't a promise of
-low heap use on every Android device.
+subject to the method's alignment. `AES-GCM` / `AES-GCM-DET` add 28 bytes, and
+SM4 padding / RSA expansion can reduce the maximum writable plaintext block
+size; expanded sizes are checked before reading writer input or fetching blocks.
+A custom `BlockSource.fetch(hash, expectedSize)` must return exactly that
+**ciphertext** size, not assume it equals `blockSize` or has AES alignment. SM4
+readers may try both padded and raw sizes, but don't reinterpret malformed
+padding after a hash-valid padded frame is fetched. PBKDF2 iteration counts
+must be positive. File sizes and offsets are `Long`; individual range lengths are
+bounded `Int` values, not whole-file allocation requests. Negative offsets or
+invalid range lengths throw `IllegalArgumentException`. Use `copyTo` for large
+exports. Memory still includes whole encrypted/decrypted blocks and, for
+`readRange`, the returned array; the limits aren't a promise of low heap use on
+every Android device.
 
 The SDK's `AranFormatException`, `AranIntegrityException`, `AranLimitException`,
 `AranPasswordException`, and `AranHttpException` extend `IOException`. They cover
 invalid/unsupported manifests, ciphertext mismatch, bounded-I/O limits, missing
-or failed wrap passwords, and non-200 HTTP responses respectively. Inspect
+or failed wrap secrets, and non-200 HTTP responses respectively. Inspect
 `AranIntegrityException.hash` or `AranHttpException.statusCode` when needed.
 Filesystem/network `IOException`s also propagate. Argument validation can throw
 `IllegalArgumentException`; malformed format bounds may instead produce
@@ -571,5 +602,5 @@ this checkout has passed them or has been tested on a device.
 To publish Maven artifacts locally (`.aar`, `.pom`, `.module`, sources JAR):
 
 ```bash
-./gradlew :aran:publishReleasePublicationToLocalRepoRepository -ParanVersion=0.1.3
+./gradlew :aran:publishReleasePublicationToLocalRepoRepository -ParanVersion=0.2.0
 ```
