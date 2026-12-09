@@ -3,6 +3,7 @@ package protocol
 import (
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"strconv"
 	"strings"
@@ -199,10 +200,14 @@ func ParseByteSize(raw string) (int64, error) {
 		if strings.HasSuffix(upper, u.suffix) {
 			numStr := strings.TrimSpace(upper[:len(upper)-len(u.suffix)])
 			f, err := strconv.ParseFloat(numStr, 64)
-			if err != nil || f < 0 {
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 				return 0, fmt.Errorf("invalid byte size %q", raw)
 			}
-			return int64(f * float64(u.mult)), nil
+			scaled := f * float64(u.mult)
+			if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled > float64(math.MaxInt64) {
+				return 0, fmt.Errorf("byte size overflow %q", raw)
+			}
+			return int64(scaled), nil
 		}
 	}
 	return 0, fmt.Errorf("invalid byte size %q", raw)

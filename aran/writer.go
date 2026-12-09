@@ -2,6 +2,7 @@ package aran
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -36,7 +37,15 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 	}
 	key := opts.Key
 	if len(key) == 0 {
-		key = DefaultKey
+		if len(opts.WrapPassword) > 0 {
+			rnd := make([]byte, 32)
+			if _, err := rand.Read(rnd); err != nil {
+				return nil, nil, fmt.Errorf("generate random key: %w", err)
+			}
+			key = rnd
+		} else {
+			key = DefaultKey
+		}
 	}
 
 	buf := make([]byte, blockSize)

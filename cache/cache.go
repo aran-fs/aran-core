@@ -67,14 +67,19 @@ func NewTieredCache(memMaxBytes int64, diskDir string, diskMaxBytes int64) *Tier
 }
 
 func (c *TieredCache) Get(hash string) ([]byte, bool) {
-	hash = strings.ToUpper(hash)
+	hash = strings.ToUpper(strings.TrimSpace(hash))
+	if aran.ValidateHash(hash) != nil {
+		return nil, false
+	}
 
 	// 1. Memory LRU
 	if c.getMemMax() > 0 {
 		c.mu.Lock()
 		if el, ok := c.memItems[hash]; ok {
 			c.memLRU.MoveToFront(el)
-			data := el.Value.(*memEntry).data
+			src := el.Value.(*memEntry).data
+			data := make([]byte, len(src))
+			copy(data, src)
 			c.mu.Unlock()
 			c.memHits.Add(1)
 			return data, true
@@ -102,7 +107,10 @@ func (c *TieredCache) Get(hash string) ([]byte, bool) {
 }
 
 func (c *TieredCache) Put(hash string, data []byte) {
-	hash = strings.ToUpper(hash)
+	hash = strings.ToUpper(strings.TrimSpace(hash))
+	if aran.ValidateHash(hash) != nil {
+		return
+	}
 	c.putMem(hash, data)
 	c.putDisk(hash, data)
 }

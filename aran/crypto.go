@@ -105,9 +105,16 @@ func UnwrapKey(kw *KeyWrap, password []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("key_wrap wrapped: %w", err)
 	}
+	const maxKeyWrapIterations = 2_000_000
+	if len(nonce) != 12 {
+		return nil, fmt.Errorf("key_wrap nonce size %d != 12", len(nonce))
+	}
 	iter := kw.Iter
 	if iter <= 0 {
 		iter = keyWrapIterations
+	}
+	if iter > maxKeyWrapIterations {
+		return nil, fmt.Errorf("key_wrap iterations %d exceeds maximum %d", iter, maxKeyWrapIterations)
 	}
 	gcm, err := newWrapGCM(password, salt, iter)
 	if err != nil {
@@ -185,7 +192,8 @@ func padToBlockSize(data []byte, blockSize, cipherBlockSize int) []byte {
 	target := len(data)
 	if target < blockSize {
 		target = blockSize
-	} else {
+	}
+	if cipherBlockSize > 1 {
 		target = ((target + cipherBlockSize - 1) / cipherBlockSize) * cipherBlockSize
 	}
 	out := make([]byte, target)
