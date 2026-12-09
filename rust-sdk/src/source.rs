@@ -96,6 +96,7 @@ impl FetchError {
     }
 }
 
+#[cfg(test)]
 pub fn verify(bytes: Vec<u8>, block: &str, size: usize) -> Result<Vec<u8>, FetchError> {
     verify_any(bytes, block, &[size])
 }
