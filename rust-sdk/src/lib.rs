@@ -1099,7 +1099,7 @@ mod tests {
             "method": "NONE",
             "block_size": 16,
             "size": 16,
-            "block_list": [{"hash": hash, "data_size": 16}]
+            "block_list": [format!("{hash},16")]
         })
         .to_string();
         let dir = tempfile::tempdir().unwrap();
