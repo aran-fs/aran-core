@@ -1310,7 +1310,7 @@
   // Build a block encryptor bound to method and key (AES, AES-GCM, AES-GCM-DET, NONE).
   // Returns an async function (plainBytes, blockSize) -> Promise<Uint8Array>.
   function makeEncryptor(method, keyStr) {
-    const upper = String(method || 'AES').toUpperCase();
+    const upper = String(method || 'AES').trim().toUpperCase();
     if (upper === 'NONE') {
       return async function (plainBytes, blockSize) {
         return padPlaintextBlock(plainBytes, blockSize);
@@ -1400,7 +1400,7 @@
     if ((hasKem ? 1 : 0) + (hasPw ? 1 : 0) + (hasEmbed ? 1 : 0) > 1) {
       throw new Error('kemPublicKey, password, and embedKey are mutually exclusive');
     }
-    const method = String(o.method || 'AES-GCM-DET').toUpperCase();
+    const method = String(o.method || 'AES-GCM-DET').trim().toUpperCase();
     const blockSize = o.blockSize == null ? 4 * 1024 * 1024 : o.blockSize;
     if (!Number.isSafeInteger(blockSize) || blockSize <= 0 || blockSize > MAX_BLOCK_BYTES) {
       throw new Error('Invalid blockSize: ' + blockSize);
@@ -1613,6 +1613,9 @@
       const raw = ArrayBuffer.isView(rawFetched)
         ? new Uint8Array(rawFetched.buffer, rawFetched.byteOffset, rawFetched.byteLength)
         : new Uint8Array(rawFetched);
+      if (raw.length > MAX_BLOCK_BYTES) {
+        throw new Error('Block ' + entry.hash + ' exceeds maximum size (' + raw.length + ' > ' + MAX_BLOCK_BYTES + ')');
+      }
       if (verifyHash) {
         const gotHash = await sha1Hex(raw);
         if (gotHash !== entry.hash) {

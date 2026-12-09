@@ -47,7 +47,7 @@ Then add the dependency in your app module `build.gradle.kts`:
 
 ```kotlin
 dependencies {
-    implementation("org.fos.aran:aran:0.2.0")
+    implementation("org.fos.aran:aran:0.2.1")
 }
 ```
 
@@ -602,5 +602,5 @@ this checkout has passed them or has been tested on a device.
 To publish Maven artifacts locally (`.aar`, `.pom`, `.module`, sources JAR):
 
 ```bash
-./gradlew :aran:publishReleasePublicationToLocalRepoRepository -ParanVersion=0.2.0
+./gradlew :aran:publishReleasePublicationToLocalRepoRepository -ParanVersion=0.2.1
 ```

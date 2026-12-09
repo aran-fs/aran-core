@@ -963,6 +963,8 @@ class AranFileDefine:
         raw_list = info.get("block_list")
         if not isinstance(raw_list, list):
             raise ValueError("malformed manifest: block_list must be a list")
+        if len(raw_list) == 0:
+            raise ValueError("malformed manifest: block_list cannot be empty")
         if len(raw_list) > MAX_ENTRIES:
             raise ValueError(f"manifest exceeds maximum entry count ({len(raw_list)} > {MAX_ENTRIES})")
 
@@ -997,8 +999,8 @@ class AranFileDefine:
         if raw_size is not None:
             if isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
                 raise ValueError(f"invalid manifest size: {raw_size!r}")
-            if raw_size != total_size:
-                raise ValueError(f"manifest size ({raw_size}) does not match block_list total ({total_size})")
+            if raw_size > total_size:
+                raise ValueError(f"manifest size ({raw_size}) exceeds block_list total ({total_size})")
             manifest_size = raw_size
         else:
             manifest_size = total_size
@@ -1067,7 +1069,7 @@ class AranFileDefine:
                 storage_path=self.storage_path,
                 block_source=self.block_source,
             )
-            sentinel.data = b"\x00"
+            sentinel.data = os.urandom(1)
             sentinel.data_2_block()
             sentinel.data = b""
             sentinel.data_size = 0

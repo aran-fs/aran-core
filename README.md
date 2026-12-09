@@ -53,9 +53,9 @@ Async Rust crate (`aran-core`) supporting all 7 `.Aran` cipher methods (`AES-GCM
 
 ```toml
 [dependencies]
-aran-core = "0.2.0"
+aran-core = "0.2.1"
 # Or pin directly to GitHub:
-# aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.2.0" }
+# aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.2.1" }
 ```
 
 ## 3. Android SDK (`android-sdk/`)
@@ -64,7 +64,7 @@ Native Kotlin/Android library (`org.fos.aran:aran`) for reading and writing `.Ar
 
 ```groovy
 dependencies {
-    implementation 'org.fos.aran:aran:0.2.0'
+    implementation 'org.fos.aran:aran:0.2.1'
 }
 ```
 

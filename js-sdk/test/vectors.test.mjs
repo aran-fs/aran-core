@@ -236,6 +236,21 @@ function toHex(u8) {
     { kemPrivateKey: dkSeed }
   );
   await assert.rejects(() => badReader.readAll(), /SHA-1 mismatch/i);
+
+  // Method trimming and MAX_BLOCK_BYTES guard in createReader
+  const trimmedRes = await encryptFile(new Uint8Array([1, 2, 3]), {
+    method: ' aes-gcm-det ',
+    blockSize: 16,
+    key: 'trim-key',
+  });
+  assert.equal(trimmedRes.manifest.method, 'AES-GCM-DET');
+  const oversizedReader = createReader(
+    trimmedRes.manifest,
+    async () => Buffer.allocUnsafe(128 * 1024 * 1024 + 1),
+    { key: 'trim-key' }
+  );
+  await assert.rejects(() => oversizedReader.readAll(), /exceeds maximum size/i);
 }
 
 console.log('vectors.test.mjs: all assertions passed');
+

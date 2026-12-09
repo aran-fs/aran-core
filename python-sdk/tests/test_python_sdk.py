@@ -467,3 +467,52 @@ class TestSourcesAndSave(unittest.TestCase):
         with self.assertRaises(ValueError):
             src.fetch("B" * 40)
         t.join(timeout=2)
+
+    def test_load_file_rejects_empty_block_list_and_allows_tail_truncation(self):
+        from aran_core import LocalBlockStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalBlockStore(tmp)
+            # 1. Reject empty block_list
+            empty_path = os.path.join(tmp, "empty_list.Aran")
+            with open(empty_path, "w", encoding="utf-8") as fh:
+                json.dump({"block_list": [], "block_size": 16, "method": "AES", "size": 0}, fh)
+            with self.assertRaises(ValueError):
+                AranFileDefine(key=b"k", block_source=store).load_file(empty_path)
+
+            # 2. Allow 0 <= size < total_size (tail truncation matching Go/Rust/JS/Android)
+            pt = b"0123456789ABCDEF"
+            ct = encrypt_block(pt, "AES-GCM-DET", b"trunc-key", 16)
+            bhash = hashlib.sha1(ct).hexdigest().upper()
+            store.put(bhash, ct)
+
+            trunc_path = os.path.join(tmp, "trunc.Aran")
+            with open(trunc_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "block_list": [f"{bhash},16"],
+                        "block_size": 16,
+                        "method": "AES-GCM-DET",
+                        "size": 10,
+                    },
+                    fh,
+                )
+            rf = AranFileDefine(key=b"trunc-key", block_source=store)
+            rf.load_file(trunc_path)
+            self.assertEqual(rf.read(), b"0123456789")
+
+            # 3. Still reject size > total_size
+            over_path = os.path.join(tmp, "over.Aran")
+            with open(over_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "block_list": [f"{bhash},16"],
+                        "block_size": 16,
+                        "method": "AES-GCM-DET",
+                        "size": 17,
+                    },
+                    fh,
+                )
+            with self.assertRaises(ValueError):
+                AranFileDefine(key=b"trunc-key", block_source=store).load_file(over_path)
+

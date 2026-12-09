@@ -13,9 +13,9 @@ Async Rust library (`aran-core`) for reading and writing the `.Aran` encrypted b
 
 ```toml
 [dependencies]
-aran-core = "0.2.0"
+aran-core = "0.2.1"
 # Or directly from GitHub:
-# aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.2.0" }
+# aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.2.1" }
 ```
 
 ## Quick Example (Encrypt & Stream Read with ML-KEM)

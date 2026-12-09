@@ -330,3 +330,45 @@ func TestEncryptStreamBatchedDedupConcurrencyAndValidation(t *testing.T) {
 		t.Fatalf("expected mutually exclusive embedding options error")
 	}
 }
+
+func TestEncryptStreamRSAAndUTF8ValidationAndOneByteZeroSentinel(t *testing.T) {
+	// 1. RSA wrap without explicit key fails
+	if _, _, err := EncryptStream(context.Background(), bytes.NewReader([]byte("rsa")), EncryptOptions{
+		Method:       "RSA",
+		BlockSize:    64,
+		WrapPassword: []byte("pw"),
+	}, nil); err == nil {
+		t.Fatalf("expected error wrapping RSA manifest without explicit private key")
+	}
+
+	// 2. EmbedPlainKey with invalid UTF-8 fails
+	if _, _, err := EncryptStream(context.Background(), bytes.NewReader([]byte("utf8")), EncryptOptions{
+		Method:        "AES-GCM-DET",
+		BlockSize:     64,
+		Key:           []byte{0xff, 0xfe, 0xfd},
+		EmbedPlainKey: true,
+	}, nil); err == nil {
+		t.Fatalf("expected error embedding non-UTF-8 plain key")
+	}
+
+	// 3. Zero-byte sentinel with BlockSize=1 (AES-GCM-DET) roundtrips via Reader
+	pool := newMemPool()
+	m, _, err := EncryptStream(context.Background(), bytes.NewReader(nil), EncryptOptions{
+		Method:    "AES-GCM-DET",
+		BlockSize: 1,
+		Key:       []byte("zero-sentinel-key"),
+	}, pool)
+	if err != nil {
+		t.Fatalf("zero sentinel BlockSize=1 failed: %v", err)
+	}
+	if m.Size != 0 || len(m.BlockList) != 1 || m.BlockList[0].DataSize != 0 {
+		t.Fatalf("unexpected zero sentinel manifest: %+v", m)
+	}
+	r := NewReader(context.Background(), m, []byte("zero-sentinel-key"), pool, 0)
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("expected 0-byte read, got len=%d err=%v", len(got), err)
+	}
+}
+
