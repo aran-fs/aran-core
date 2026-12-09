@@ -5,3 +5,5 @@ coverage.html
 Thumbs.db
 .idea/
 .vscode/
+rust-sdk/target/
+rust-sdk/Cargo.lock

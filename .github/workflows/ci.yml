@@ -16,6 +16,20 @@ jobs:
       - run: go test -race -v ./...
       - run: go vet ./...
 
+  rust-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test Rust SDK
+        working-directory: rust-sdk
+        run: cargo test
+      - name: Clippy Rust SDK
+        working-directory: rust-sdk
+        run: cargo clippy --all-targets -- -D warnings
+
   android-sdk:
     runs-on: ubuntu-latest
     steps:

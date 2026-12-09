@@ -1,6 +1,6 @@
 # aran-core
 
-Core libraries for the **Aran** encrypted block-storage ecosystem (`.Aran` manifests, streaming encryption/decryption, two-tier block LRU cache, P2P UDP block swarm, and shared protocol types) — including Go packages and the native Android/Kotlin SDK.
+Core libraries for the **Aran** encrypted block-storage ecosystem (`.Aran` manifests, streaming encryption/decryption, two-tier block LRU cache, P2P UDP block swarm, and shared protocol types) — including Go packages, Rust crate (`aran-core`), and the native Android/Kotlin SDK.
 
 ## Go Packages
 
@@ -27,6 +27,17 @@ See [`examples/cdn-download/main.go`](examples/cdn-download/main.go):
 
 ```bash
 go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.us -out ./demo.mp4
+```
+
+## Rust SDK (`rust-sdk/`)
+
+Async Rust crate (`aran-core`) supporting `.Aran` manifest parsing, all five ciphers (`AES`, `BLOWFISH`, `SM4`, `RSA`, `NONE`), shared disk LRU block cache, mirrored HTTP fetches with retries/warming, and the UDP P2P block swarm & seeder.
+
+### Cargo Installation
+
+```toml
+[dependencies]
+aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.1.4" }
 ```
 
 ## Android SDK (`android-sdk/`)
@@ -65,6 +76,9 @@ dependencies {
 ```bash
 # Go packages
 go test -v ./...
+
+# Rust SDK
+cargo test --manifest-path rust-sdk/Cargo.toml
 
 # Android SDK
 cd android-sdk && ./gradlew :aran:testDebugUnitTest :aran:lintDebug :aran:assembleRelease

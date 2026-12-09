@@ -1,0 +1,321 @@
+//! Block decryption for every `.Aran` method (Metafile ARAN-FORMAT.md §4).
+use super::manifest::{Method, DEFAULT_KEY, MAX_BLOCK_BYTES};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use cipher::{generic_array::GenericArray, BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
+use rsa::{pkcs1::DecodeRsaPrivateKey, traits::PublicKeyParts, Pkcs1v15Encrypt, RsaPrivateKey};
+
+/// The format's built-in sample keypair (Metafile android-sdk AranRsa.samplePrivate,
+/// caddy-aran/aran/encrypt.go), used when an RSA manifest carries the default key.
+const SAMPLE_RSA_PRIVATE: &str = "-----BEGIN RSA PRIVATE KEY-----
+MIIBPAIBAAJBAJI8qhcOmltCPtz1GyZRzXk0tKRWo3MJ2NT6zLwGM4nIeHPeYbmJ
+fVCl+x6AW+fvGEIZ4CBf7a94ocCefa1Cjf8CAwEAAQJAYSkLPYyHQ/DswXPcmQYq
+xcgd6T5jFLDLLx5/XsGjgxVZQUtwXu1NmvCXfmyJkj32CaNsQFz2pAaDHqw92O9F
+IQIjAMXGllAAqNEY+7T1cNvL51QPngZ6eBLgX7OJJ3roGZKKoY8CHwC9SdjL9fB6
+m3IM35ZKxaX5vF/G7Dp+4KD/VO9UNJECIwCYsXe/kKLFvQoobg6SQ9z3047n5Ynq
+2PxKOqwWgjesIggVAh4YcAlCQ805NwphaRhRLPVBqbU/zE29Bakjbca8O1ECIimC
+wmcx8tnSh75d2jlMUF7dRfvWil3cnqZ4/7YEyKvMqqo=
+-----END RSA PRIVATE KEY-----
+";
+
+struct Rsa {
+    key: RsaPrivateKey,
+    modulus_bytes: usize,
+    chunk: usize,
+}
+
+pub struct Cipher {
+    method: Method,
+    key: Vec<u8>,
+    rsa: Option<Rsa>,
+}
+
+/// `derived[i] = key[i mod len]` for `i < n` (§4.2).
+fn repeat(key: &[u8], n: usize) -> Vec<u8> {
+    (0..n).map(|i| key[i % key.len()]).collect()
+}
+
+impl Cipher {
+    pub fn new(method: Method, key: &[u8]) -> Result<Self> {
+        let key = if key.is_empty() {
+            DEFAULT_KEY.to_vec()
+        } else {
+            key.to_vec()
+        };
+        let rsa = (method == Method::Rsa)
+            .then(|| Self::rsa(&key))
+            .transpose()?;
+        Ok(Self { method, key, rsa })
+    }
+
+    fn rsa(key: &[u8]) -> Result<Rsa> {
+        let pem = if key == DEFAULT_KEY {
+            SAMPLE_RSA_PRIVATE
+        } else {
+            std::str::from_utf8(key)
+                .map_err(|error| anyhow!("Invalid .Aran RSA key: not UTF-8 ({error})"))?
+        };
+        let pem = pem.trim();
+        ensure!(
+            pem.starts_with("-----BEGIN RSA PRIVATE KEY-----"),
+            ".Aran RSA decryption requires a private PKCS#1 PEM key"
+        );
+        let key = RsaPrivateKey::from_pkcs1_pem(pem)
+            .map_err(|error| anyhow!("Invalid .Aran RSA key: {error}"))?;
+        let modulus_bytes = key.size();
+        ensure!(
+            modulus_bytes > 11,
+            ".Aran RSA modulus too small ({modulus_bytes} bytes)"
+        );
+        Ok(Rsa {
+            key,
+            modulus_bytes,
+            chunk: modulus_bytes - 11,
+        })
+    }
+
+    /// Possible ciphertext lengths of one block, in the order the reader tries them.
+    pub fn ciphertext_sizes(&self, block_size: usize) -> Vec<usize> {
+        match self.method {
+            Method::Aes | Method::Blowfish | Method::None => vec![block_size],
+            Method::Rsa => {
+                let rsa = self.rsa.as_ref().expect("RSA key parsed in new");
+                let size = block_size.div_ceil(rsa.chunk) * rsa.modulus_bytes;
+                if size <= MAX_BLOCK_BYTES {
+                    vec![size]
+                } else {
+                    Vec::new()
+                }
+            }
+            Method::Sm4 => {
+                // PKCS#7 framing (Python / Android writers) first, then Go raw ECB.
+                let mut sizes = Vec::with_capacity(2);
+                let padded = (block_size / 16 + 1) * 16;
+                if padded <= MAX_BLOCK_BYTES {
+                    sizes.push(padded);
+                }
+                if block_size.is_multiple_of(16) {
+                    sizes.push(block_size);
+                }
+                sizes
+            }
+        }
+    }
+
+    /// Decrypts one ciphertext block into exactly `block_size` plaintext bytes
+    /// (the caller slices off the random tail by `data_size`). CPU-heavy: call it
+    /// off the async runtime.
+    pub fn decrypt(&self, ciphertext: &[u8], block_size: usize) -> Result<Vec<u8>> {
+        let sizes = self.ciphertext_sizes(block_size);
+        ensure!(
+            sizes.contains(&ciphertext.len()),
+            "Invalid .Aran ciphertext length {} (expected {sizes:?})",
+            ciphertext.len()
+        );
+        let plaintext = match self.method {
+            Method::Aes => {
+                let key = repeat(&self.key, 32);
+                let mut buffer = ciphertext.to_vec();
+                cbc::Decryptor::<aes::Aes256>::new_from_slices(&key, DEFAULT_KEY)
+                    .expect("32-byte key and 16-byte IV")
+                    .decrypt_padded_mut::<cipher::block_padding::NoPadding>(&mut buffer)
+                    .map_err(|_| {
+                        anyhow!("Invalid .Aran AES ciphertext ({} bytes)", ciphertext.len())
+                    })?;
+                buffer
+            }
+            Method::Blowfish => {
+                let length = if self.key.len() < 4 {
+                    56
+                } else {
+                    self.key.len().min(56)
+                };
+                let engine: blowfish::Blowfish =
+                    blowfish::Blowfish::new_from_slice(&repeat(&self.key, length))
+                        .map_err(|_| anyhow!("Invalid .Aran Blowfish key ({length} bytes)"))?;
+                ecb(&engine, ciphertext, 8)?
+            }
+            Method::Sm4 => {
+                let engine = sm4::Sm4::new_from_slice(&repeat(&self.key, 16)).expect("16-byte key");
+                let raw = ecb(&engine, ciphertext, 16)?;
+                if ciphertext.len() == block_size {
+                    raw
+                } else {
+                    let padding = *raw.last().context("Empty .Aran SM4 block")? as usize;
+                    ensure!(
+                        (1..=16).contains(&padding) && raw.len() - padding == block_size,
+                        "Invalid .Aran SM4 PKCS#7 padding length {padding} (wrong key?)"
+                    );
+                    ensure!(
+                        raw[block_size..].iter().all(|&b| b as usize == padding),
+                        "Invalid .Aran SM4 PKCS#7 padding bytes (wrong key?)"
+                    );
+                    raw[..block_size].to_vec()
+                }
+            }
+            Method::Rsa => {
+                let rsa = self.rsa.as_ref().expect("RSA key parsed in new");
+                let mut output = Vec::with_capacity(block_size);
+                for (index, chunk) in ciphertext.chunks(rsa.modulus_bytes).enumerate() {
+                    let recovered = rsa.key.decrypt(Pkcs1v15Encrypt, chunk).map_err(|_| {
+                        anyhow!("Invalid .Aran RSA PKCS#1 v1.5 ciphertext in chunk {index} (wrong key?)")
+                    })?;
+                    let expected = rsa.chunk.min(block_size - output.len());
+                    ensure!(
+                        recovered.len() == expected,
+                        "Invalid .Aran RSA plaintext chunk {index} length {} (expected {expected})",
+                        recovered.len()
+                    );
+                    output.extend_from_slice(&recovered);
+                }
+                output
+            }
+            Method::None => ciphertext.to_vec(),
+        };
+        ensure!(
+            plaintext.len() == block_size,
+            "Invalid recovered .Aran plaintext length {} (expected {block_size})",
+            plaintext.len()
+        );
+        Ok(plaintext)
+    }
+}
+
+fn ecb<C: BlockDecrypt>(engine: &C, input: &[u8], block: usize) -> Result<Vec<u8>> {
+    if !input.len().is_multiple_of(block) {
+        bail!(
+            "Invalid .Aran ECB ciphertext length {} (not a multiple of {block})",
+            input.len()
+        );
+    }
+    let mut output = input.to_vec();
+    for chunk in output.chunks_exact_mut(block) {
+        engine.decrypt_block(GenericArray::from_mut_slice(chunk));
+    }
+    Ok(output)
+}
+
+/// Uppercase SHA-1 hex, the block's content address (§3).
+pub fn hash(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02X}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn aes_matches_the_fos_engine_vector() {
+        // Metafile chrome-extension/lib/aes.test.mjs vector 2: default key and IV, three blocks.
+        let ct = hex("042e92ba99e00f77f834ffea2aff555ecb9223fa38fc4c0ab0d31855ec9bc81a5195fdff72194c644e763de52b417bf6");
+        let pt = Cipher::new(Method::Aes, b"")
+            .unwrap()
+            .decrypt(&ct, 48)
+            .unwrap();
+        assert_eq!(pt, (0u8..48).collect::<Vec<_>>());
+    }
+
+    /// Blocks written by the Python reference (SM4 PKCS#7) and the Go port (SM4 raw)
+    /// decrypt to the original bytes under every method and both key shapes.
+    #[test]
+    fn decrypts_reference_blocks_from_python_and_go() {
+        let mut checked = 0;
+        for fixtures in [
+            include_str!("testdata/python-main.json"),
+            include_str!("testdata/go-caddy-aran.json"),
+        ] {
+            let fixtures: serde_json::Value = serde_json::from_str(fixtures).unwrap();
+            for (name, fixture) in fixtures.as_object().unwrap() {
+                let method = match fixture["method"].as_str().unwrap() {
+                    "AES" => Method::Aes,
+                    "BLOWFISH" => Method::Blowfish,
+                    "SM4" => Method::Sm4,
+                    "RSA" => Method::Rsa,
+                    _ => Method::None,
+                };
+                let block_size = fixture["block_size"].as_u64().unwrap() as usize;
+                let cipher =
+                    Cipher::new(method, fixture["key"].as_str().unwrap().as_bytes()).unwrap();
+                for block in fixture["blocks"].as_array().unwrap() {
+                    let ciphertext = hex(block["ct"].as_str().unwrap());
+                    assert_eq!(hash(&ciphertext), block["sha1"].as_str().unwrap(), "{name}");
+                    let data = hex(block["data"].as_str().unwrap());
+                    let plaintext = cipher.decrypt(&ciphertext, block_size).unwrap();
+                    assert_eq!(&plaintext[..data.len()], &data[..], "{name}");
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 36);
+    }
+
+    /// Full blocks are deterministic, so both writers must agree byte for byte
+    /// wherever they share a framing (all but SM4 and randomized RSA).
+    #[test]
+    fn python_and_go_full_blocks_agree_for_deterministic_methods() {
+        let python: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/python-main.json")).unwrap();
+        let go: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/go-caddy-aran.json")).unwrap();
+        for name in [
+            "AES-default",
+            "AES-short",
+            "BLOWFISH-default",
+            "BLOWFISH-short",
+            "NONE-default",
+        ] {
+            assert_eq!(
+                python[name]["blocks"][0]["ct"], go[name]["blocks"][0]["ct"],
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_derivation_repeats_and_truncates() {
+        assert_eq!(
+            repeat(b"Yes,We_Loving_U.", 32),
+            b"Yes,We_Loving_U.Yes,We_Loving_U.".to_vec()
+        );
+        assert_eq!(repeat(b"abc", 5), b"abcab".to_vec());
+        assert_eq!(repeat(&[7; 40], 32).len(), 32);
+    }
+
+    #[test]
+    fn sm4_offers_pkcs7_then_raw_framing_and_rsa_sizes_follow_the_modulus() {
+        let sm4 = Cipher::new(Method::Sm4, b"").unwrap();
+        assert_eq!(sm4.ciphertext_sizes(32), vec![48, 32]);
+        assert_eq!(sm4.ciphertext_sizes(30), vec![32]);
+        let rsa = Cipher::new(Method::Rsa, b"").unwrap();
+        // 512-bit sample key: 64-byte chunks carrying 53 plaintext bytes.
+        assert_eq!(rsa.ciphertext_sizes(106), vec![128]);
+        assert_eq!(rsa.ciphertext_sizes(107), vec![192]);
+    }
+
+    #[test]
+    fn rejects_wrong_lengths_and_bad_padding() {
+        let aes = Cipher::new(Method::Aes, b"").unwrap();
+        assert!(aes.decrypt(&[0; 32], 48).is_err());
+        let sm4 = Cipher::new(Method::Sm4, b"").unwrap();
+        // 48 bytes of zeros decrypt to garbage whose last byte is not valid PKCS#7 for B=32.
+        assert!(sm4.decrypt(&[0; 48], 32).is_err());
+        assert!(Cipher::new(Method::Rsa, b"not a pem").is_err());
+    }
+
+    #[test]
+    fn none_passes_through_and_hash_is_uppercase_sha1() {
+        let plain = Cipher::new(Method::None, b"")
+            .unwrap()
+            .decrypt(b"abcd", 4)
+            .unwrap();
+        assert_eq!(plain, b"abcd");
+        assert_eq!(hash(b"abc"), "A9993E364706816ABA3E25717850C26C9CD0D89D");
+    }
+}
