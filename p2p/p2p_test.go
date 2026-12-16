@@ -572,3 +572,125 @@ func TestLivePeerCacheReuseAndStaleFallback(t *testing.T) {
 		t.Fatalf("second cached fetch failed: err=%v", err)
 	}
 }
+
+func TestDeadCachedPeerDoesNotStarveUncachedPeer(t *testing.T) {
+	b1 := bytes.Repeat([]byte("peer1-"), 256)
+	b2 := bytes.Repeat([]byte("peer2-"), 256)
+	h1, h2 := aran.BlockHash(b1), aran.BlockHash(b2)
+
+	cache1 := cache.NewTieredCache(2<<20, t.TempDir(), 4<<20)
+	cache1.Put(h1, b1)
+	deadSeeder := NewNode(Options{
+		Group:        "starve-g",
+		ServeEnabled: true,
+		ServeRateBPS: 32 << 20,
+		LocalStore:   cache1,
+	})
+	if err := deadSeeder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := loopbackAddr(deadSeeder.ListenAddr(), "127.0.0.1")
+
+	cache2 := cache.NewTieredCache(2<<20, t.TempDir(), 4<<20)
+	cache2.Put(h2, b2)
+	liveSeeder := NewNode(Options{
+		Group:        "starve-g",
+		ServeEnabled: true,
+		ServeRateBPS: 32 << 20,
+		LocalStore:   cache2,
+	})
+	if err := liveSeeder.Start(); err != nil {
+		deadSeeder.Close()
+		t.Fatal(err)
+	}
+	defer liveSeeder.Close()
+	liveAddr := loopbackAddr(liveSeeder.ListenAddr(), "127.0.0.1")
+
+	leecher := NewNode(Options{
+		Group:        "starve-g",
+		StaticPeers:  []string{deadAddr, liveAddr},
+		ServeEnabled: false,
+		Timeout:      5 * time.Second,
+	})
+	if err := leecher.Start(); err != nil {
+		deadSeeder.Close()
+		t.Fatal(err)
+	}
+	defer leecher.Close()
+
+	// Seed cache with deadSeeder only, then kill deadSeeder before fetching b2 from uncached liveSeeder.
+	deadUDP, err := net.ResolveUDPAddr("udp", deadAddr)
+	if err != nil {
+		deadSeeder.Close()
+		t.Fatal(err)
+	}
+	leecher.recordLivePeer(deadUDP, "", 5*time.Millisecond)
+	deadSeeder.Close()
+
+	// Short deadline (< default 2.5s probeHoldCap) must still leave budget to fall back to liveSeeder.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	got, err := leecher.FetchBlock(ctx, h2)
+	if err != nil {
+		t.Fatalf("expected fallback to uncached liveSeeder within 2s, got err=%v", err)
+	}
+	if !bytes.Equal(got, b2) {
+		t.Fatalf("fallback block payload mismatch")
+	}
+}
+
+func TestCachedLivePeerValidatesPeerID(t *testing.T) {
+	n := NewNode(Options{Group: "id-check"})
+	ua := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 41234}
+	n.recordLivePeer(ua, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 10*time.Millisecond)
+
+	reboundTarget := []peerCandidate{{
+		key:   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		id:    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		addrs: []*net.UDPAddr{ua},
+	}}
+	if got := n.getCachedLivePeers(reboundTarget); len(got) != 0 {
+		t.Fatalf("expected peer ID mismatch to miss live cache, got %d hits", len(got))
+	}
+
+	matchingTarget := []peerCandidate{{
+		key:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		id:    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		addrs: []*net.UDPAddr{ua},
+	}}
+	if got := n.getCachedLivePeers(matchingTarget); len(got) != 1 {
+		t.Fatalf("expected matching peer ID to hit live cache, got %d hits", len(got))
+	}
+}
+
+func TestPacerBurstPruneThrottled(t *testing.T) {
+	n := NewNode(Options{Group: "pacer-throttle"})
+	now := time.Now()
+	n.pacerMu.Lock()
+	for i := 0; i < maxPacersBeforePrune+10; i++ {
+		b := newTokenBucket(1 << 20)
+		b.lastAccess = now
+		n.pacers[fmt.Sprintf("10.0.%d.%d:4000", i/256, i%256)] = b
+	}
+	n.pacerLastPrune = now.Add(-burstPruneCooldown - time.Second)
+	n.pacerMu.Unlock()
+
+	_ = n.getPacer("10.1.0.1:4000")
+	n.pacerMu.Lock()
+	firstPrune := n.pacerLastPrune
+	// Insert an expired entry immediately after prune; cooldown should throttle immediate rescan.
+	expired := newTokenBucket(1 << 20)
+	expired.lastAccess = now.Add(-pacerIdleTTL - time.Minute)
+	n.pacers["10.2.0.1:4000"] = expired
+	n.pacerMu.Unlock()
+
+	_ = n.getPacer("10.1.0.2:4000")
+	n.pacerMu.Lock()
+	secondPrune := n.pacerLastPrune
+	_, stillPresent := n.pacers["10.2.0.1:4000"]
+	n.pacerMu.Unlock()
+
+	if !secondPrune.Equal(firstPrune) || !stillPresent {
+		t.Fatalf("expected burst prune cooldown to throttle immediate full-map rescan")
+	}
+}

@@ -170,6 +170,23 @@ for (const [method, bs] of [
     block_list: [`${h},${max64MiB + 16}`], block_size: max64MiB + 16, method: 'AES', size: max64MiB + 16,
   }), /invalid manifest block_size/i);
 
+  // fetchBlock default maxBytes must allow 64 MiB + 28-byte AES-GCM frame overhead, while rejecting 64 MiB + 29
+  const { fetchBlock } = await import('../index.mjs');
+  await assert.rejects(() => fetchBlock('https://example.test/meta/' + h, h, {
+    retries: 0,
+    fetchImpl: async () => new Response(new Uint8Array(4), {
+      status: 200,
+      headers: { 'content-length': String(max64MiB + 28) },
+    }),
+  }), /hash mismatch/i);
+  await assert.rejects(() => fetchBlock('https://example.test/meta/' + h, h, {
+    retries: 0,
+    fetchImpl: async () => new Response(new Uint8Array(4), {
+      status: 200,
+      headers: { 'content-length': String(max64MiB + 29) },
+    }),
+  }), /exceeds max size/i);
+
   // Simulate Node 18 without globalThis.crypto when requiring aran-core.js directly
   const fs = await import('node:fs');
   const vm = await import('node:vm');

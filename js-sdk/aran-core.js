@@ -55,6 +55,7 @@
   const AES_GCM_DET_ENC_INFO = 'aran-block-aes-gcm-det-enc-v1';
   const AES_GCM_DET_NONCE_INFO = 'aran-block-aes-gcm-det-nonce-v1';
   const AES_GCM_OVERHEAD = 28; // 12-byte nonce + 16-byte tag
+  const MAX_CIPHERTEXT_BYTES = MAX_BLOCK_BYTES + AES_GCM_OVERHEAD;
 
   const _enc = new TextEncoder();
   const FIXED_IV = _enc.encode(FIXED_IV_STR);
@@ -395,7 +396,7 @@
     const wantUpper = hashStr.toUpperCase();
     const retries = o.retries == null ? 5 : o.retries;
     const baseDelay = o.baseDelay == null ? 400 : o.baseDelay;
-    const maxBytes = o.maxBytes == null ? MAX_BLOCK_BYTES : o.maxBytes;
+    const maxBytes = o.maxBytes == null ? MAX_CIPHERTEXT_BYTES : o.maxBytes;
     const f = o.fetchImpl || fetch;
     const signal = o.signal;
     let lastErr;
@@ -1373,7 +1374,7 @@
         return keysPromise;
       };
       return async function (plainBytes, blockSize) {
-        if (blockSize + AES_GCM_OVERHEAD > MAX_BLOCK_BYTES) {
+        if (blockSize + AES_GCM_OVERHEAD > MAX_CIPHERTEXT_BYTES) {
           throw new Error(upper + ' ciphertext exceeds maximum block limit');
         }
         const padded = padPlaintextBlock(plainBytes, blockSize);

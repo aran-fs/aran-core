@@ -105,11 +105,13 @@ type Node struct {
 	staticPeerAddrs  map[string]bool
 	lastOnDemandRef  time.Time
 
-	authMu    sync.RWMutex
-	authPeers map[string]time.Time
+	authMu        sync.RWMutex
+	authPeers     map[string]time.Time
+	authLastPrune time.Time
 
-	liveMu    sync.RWMutex
-	livePeers map[string]livePeerEntry
+	liveMu        sync.RWMutex
+	livePeers     map[string]livePeerEntry
+	liveLastPrune time.Time
 
 	discErrMu sync.RWMutex
 	discErr   string
@@ -142,6 +144,7 @@ type blockMsg struct {
 
 type livePeerEntry struct {
 	addr      *net.UDPAddr
+	peerID    string
 	rtt       time.Duration
 	expiresAt time.Time
 }
@@ -556,6 +559,7 @@ const (
 	peerAuthTTL          = 3 * time.Minute
 	pacerIdleTTL         = 5 * time.Minute
 	pacerPruneInterval   = time.Minute
+	burstPruneCooldown   = 5 * time.Second
 	maxPacersBeforePrune = 256
 	livePeerCacheTTL     = 20 * time.Second
 	maxLivePeersCache    = 512
@@ -582,6 +586,7 @@ func (n *Node) pruneMaps(now time.Time) {
 			delete(n.authPeers, k)
 		}
 	}
+	n.authLastPrune = now
 	n.authMu.Unlock()
 
 	n.pacerMu.Lock()
@@ -594,10 +599,11 @@ func (n *Node) pruneMaps(now time.Time) {
 			delete(n.livePeers, k)
 		}
 	}
+	n.liveLastPrune = now
 	n.liveMu.Unlock()
 }
 
-func (n *Node) recordLivePeer(addr *net.UDPAddr, rtt time.Duration) {
+func (n *Node) recordLivePeer(addr *net.UDPAddr, peerID string, rtt time.Duration) {
 	key := canonicalUDPKey(addr)
 	if key == "" {
 		return
@@ -606,15 +612,17 @@ func (n *Node) recordLivePeer(addr *net.UDPAddr, rtt time.Duration) {
 	n.liveMu.Lock()
 	n.livePeers[key] = livePeerEntry{
 		addr:      addr,
+		peerID:    strings.ToLower(peerID),
 		rtt:       rtt,
 		expiresAt: now.Add(livePeerCacheTTL),
 	}
-	if len(n.livePeers) > maxLivePeersCache {
+	if len(n.livePeers) > maxLivePeersCache && now.Sub(n.liveLastPrune) >= burstPruneCooldown {
 		for k, ent := range n.livePeers {
 			if now.After(ent.expiresAt) {
 				delete(n.livePeers, k)
 			}
 		}
+		n.liveLastPrune = now
 	}
 	n.liveMu.Unlock()
 }
@@ -664,6 +672,9 @@ func (n *Node) getCachedLivePeers(targets []peerCandidate) []*net.UDPAddr {
 		var best *scoredPeer
 		for _, ua := range t.addrs {
 			if ent, ok := n.livePeers[canonicalUDPKey(ua)]; ok && now.Before(ent.expiresAt) {
+				if t.id != "" && ent.peerID != t.id {
+					continue
+				}
 				if best == nil || ent.rtt < best.rtt {
 					cand := scoredPeer{addr: ent.addr, rtt: ent.rtt}
 					best = &cand
@@ -692,16 +703,17 @@ func (n *Node) markPeerAuthorized(addr *net.UDPAddr) {
 	if key == "" {
 		return
 	}
+	now := time.Now()
 	n.authMu.Lock()
-	n.authPeers[key] = time.Now().Add(peerAuthTTL)
-	// Opportunistic prune if map grows
-	if len(n.authPeers) > 1024 {
-		now := time.Now()
+	n.authPeers[key] = now.Add(peerAuthTTL)
+	// Throttled opportunistic prune if map grows
+	if len(n.authPeers) > 1024 && now.Sub(n.authLastPrune) >= burstPruneCooldown {
 		for k, exp := range n.authPeers {
 			if now.After(exp) {
 				delete(n.authPeers, k)
 			}
 		}
+		n.authLastPrune = now
 	}
 	n.authMu.Unlock()
 }
@@ -1056,10 +1068,28 @@ func (n *Node) FetchBlock(ctx context.Context, hash string) ([]byte, error) {
 	defer cancel()
 
 	// Fast path: reuse recently verified live peers (ordered by lowest RTT) to skip
-	// per-block PING handshake overhead during streaming fetches.
+	// per-block PING handshake overhead during streaming fetches. Use a bounded hold/stall
+	// budget so a dead cached peer cannot starve fallback probing of uncached targets.
 	var alreadyAbsent map[string]bool
 	if cachedLive := n.getCachedLivePeers(targets); len(cachedLive) > 0 {
-		data, absent, stale, err := n.fetchFromLivePeers(fetchCtx, hash, cachedLive)
+		cachedHoldCap := 800 * time.Millisecond
+		cachedStallCap := 4 * time.Second
+		if dl, ok := fetchCtx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return nil, fmt.Errorf("p2p fetch %s: %w", hash, context.DeadlineExceeded)
+			}
+			if budget := rem / 3; budget < cachedHoldCap {
+				cachedHoldCap = budget
+			}
+			if cachedHoldCap < 100*time.Millisecond {
+				cachedHoldCap = min(rem/2, 100*time.Millisecond)
+			}
+			if stallBudget := rem / 2; stallBudget < cachedStallCap {
+				cachedStallCap = stallBudget
+			}
+		}
+		data, absent, stale, err := n.fetchFromLivePeers(fetchCtx, hash, cachedLive, cachedHoldCap, cachedStallCap)
 		if err == nil {
 			return data, nil
 		}
@@ -1094,7 +1124,7 @@ func (n *Node) FetchBlock(ctx context.Context, hash string) ([]byte, error) {
 		livePeers = filtered
 	}
 
-	data, _, stale, err := n.fetchFromLivePeers(fetchCtx, hash, livePeers)
+	data, _, stale, err := n.fetchFromLivePeers(fetchCtx, hash, livePeers, 0, 0)
 	if err != nil {
 		if len(stale) > 0 {
 			n.invalidateLivePeers(stale)
@@ -1104,7 +1134,7 @@ func (n *Node) FetchBlock(ctx context.Context, hash string) ([]byte, error) {
 	return data, nil
 }
 
-func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePeers []*net.UDPAddr) (out []byte, absentSet map[string]bool, stalePeers []*net.UDPAddr, err error) {
+func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePeers []*net.UDPAddr, holdCap, stallCap time.Duration) (out []byte, absentSet map[string]bool, stalePeers []*net.UDPAddr, err error) {
 	liveSet := make(map[string]bool, len(livePeers))
 	for _, p := range livePeers {
 		liveSet[canonicalUDPKey(p)] = true
@@ -1172,6 +1202,18 @@ func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePee
 		stallTimeout    = 4 * time.Second
 		probeHoldCap    = 2500 * time.Millisecond
 	)
+	effectiveHoldCap := holdCap
+	if effectiveHoldCap <= 0 {
+		effectiveHoldCap = probeHoldCap
+	}
+	effectiveStallTimeout := stallCap
+	if effectiveStallTimeout <= 0 {
+		effectiveStallTimeout = stallTimeout
+	}
+	effectiveFrag0Retry := frag0RetryEvery
+	if half := effectiveHoldCap / 2; half < effectiveFrag0Retry && half >= 50*time.Millisecond {
+		effectiveFrag0Retry = half
+	}
 
 	tick := time.NewTicker(25 * time.Millisecond)
 	defer tick.Stop()
@@ -1250,11 +1292,11 @@ func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePee
 
 		case now := <-tick.C:
 			if len(holders) == 0 {
-				if now.Sub(startTime) > probeHoldCap {
+				if now.Sub(startTime) > effectiveHoldCap {
 					return nil, absentSet, collectSilent(), fmt.Errorf("p2p no holder responded for %s", hash)
 				}
 				// Bounded retry for initial fragment-0 possession check in case of UDP packet loss
-				if frag0Retries < maxFrag0Retries && now.Sub(lastFrag0Req) >= frag0RetryEvery {
+				if frag0Retries < maxFrag0Retries && now.Sub(lastFrag0Req) >= effectiveFrag0Retry {
 					frag0Retries++
 					lastFrag0Req = now
 					for _, p := range livePeers {
@@ -1265,7 +1307,7 @@ func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePee
 				}
 				continue
 			}
-			if now.Sub(lastRx) > stallTimeout {
+			if now.Sub(lastRx) > effectiveStallTimeout {
 				return nil, absentSet, holders, fmt.Errorf("p2p stalled for %s (%d/%d frags)", hash, received, totalFrags)
 			}
 
@@ -1363,7 +1405,7 @@ func (n *Node) probeLivePeers(ctx context.Context, targets []peerCandidate) ([]*
 				continue
 			}
 			n.markPeerAuthorized(ev.addr)
-			n.recordLivePeer(ev.addr, time.Since(probeStart))
+			n.recordLivePeer(ev.addr, gotID, time.Since(probeStart))
 
 			peerKey := gotID
 			if peerKey == "" {
@@ -1513,7 +1555,8 @@ func (n *Node) getPacer(addrKey string) *tokenBucket {
 		n.pacers[addrKey] = b
 	}
 	b.lastAccess = now
-	if len(n.pacers) > maxPacersBeforePrune || now.Sub(n.pacerLastPrune) >= pacerPruneInterval {
+	sincePrune := now.Sub(n.pacerLastPrune)
+	if sincePrune >= pacerPruneInterval || (len(n.pacers) > maxPacersBeforePrune && sincePrune >= burstPruneCooldown) {
 		n.prunePacersLocked(now)
 	}
 	return b
