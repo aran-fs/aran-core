@@ -1645,8 +1645,8 @@
       const raw = ArrayBuffer.isView(rawFetched)
         ? new Uint8Array(rawFetched.buffer, rawFetched.byteOffset, rawFetched.byteLength)
         : new Uint8Array(rawFetched);
-      if (raw.length > MAX_BLOCK_BYTES) {
-        throw new Error('Block ' + entry.hash + ' exceeds maximum size (' + raw.length + ' > ' + MAX_BLOCK_BYTES + ')');
+      if (raw.length > MAX_CIPHERTEXT_BYTES) {
+        throw new Error('Block ' + entry.hash + ' exceeds maximum size (' + raw.length + ' > ' + MAX_CIPHERTEXT_BYTES + ')');
       }
       if (verifyHash) {
         const gotHash = await sha1Hex(raw);

@@ -187,6 +187,33 @@ for (const [method, bs] of [
     }),
   }), /exceeds max size/i);
 
+  // createReader must accept a max-size 64 MiB AES-GCM-DET ciphertext block (64 MiB + 28 bytes)
+  // and reject an oversized block (64 MiB + 29 bytes)
+  const { createReader } = await import('../index.mjs');
+  const encMax = makeEncryptor('AES-GCM-DET', 'max-block-key');
+  const maxPlain = new Uint8Array(128);
+  for (let i = 0; i < maxPlain.length; i++) maxPlain[i] = (i * 7) & 0xff;
+  const maxCt = await encMax(maxPlain, max64MiB);
+  assert.equal(maxCt.length, max64MiB + 28);
+  const maxHash = await sha1Hex(maxCt);
+  const maxManifest = {
+    block_list: [`${maxHash},${maxPlain.length}`],
+    block_size: max64MiB,
+    method: 'AES-GCM-DET',
+    size: maxPlain.length,
+  };
+  const maxReader = createReader(maxManifest, async () => maxCt, {
+    key: 'max-block-key',
+  });
+  const gotMax = await maxReader.readRange(0, maxPlain.length - 1);
+  assert.deepEqual(gotMax, maxPlain);
+
+  const oversizedReader = createReader(maxManifest, async () => new Uint8Array(max64MiB + 29), {
+    key: 'max-block-key',
+    verifyHash: false,
+  });
+  await assert.rejects(() => oversizedReader.readRange(0, 0), /exceeds maximum size/i);
+
   // Simulate Node 18 without globalThis.crypto when requiring aran-core.js directly
   const fs = await import('node:fs');
   const vm = await import('node:vm');
