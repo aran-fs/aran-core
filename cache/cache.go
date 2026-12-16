@@ -83,16 +83,18 @@ func (c *TieredCache) Get(hash string) ([]byte, bool) {
 	// 1. Memory LRU
 	if c.getMemMax() > 0 {
 		c.mu.Lock()
+		var src []byte
 		if el, ok := c.memItems[hash]; ok {
 			c.memLRU.MoveToFront(el)
-			src := el.Value.(*memEntry).data
+			src = el.Value.(*memEntry).data
+		}
+		c.mu.Unlock()
+		if src != nil {
 			data := make([]byte, len(src))
 			copy(data, src)
-			c.mu.Unlock()
 			c.memHits.Add(1)
 			return data, true
 		}
-		c.mu.Unlock()
 		c.memMisses.Add(1)
 	}
 
@@ -125,16 +127,29 @@ func (c *TieredCache) Put(hash string, data []byte) {
 
 func (c *TieredCache) putMem(hash string, data []byte) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.memMaxBytes <= 0 || int64(len(data)) > c.memMaxBytes {
+		c.mu.Unlock()
+		return
+	}
+	if el, ok := c.memItems[hash]; ok {
+		c.memLRU.MoveToFront(el)
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	cp := make([]byte, len(data))
+	copy(cp, data)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.memMaxBytes <= 0 || int64(len(cp)) > c.memMaxBytes {
 		return
 	}
 	if el, ok := c.memItems[hash]; ok {
 		c.memLRU.MoveToFront(el)
 		return
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
 	el := c.memLRU.PushFront(&memEntry{hash: hash, data: cp})
 	c.memItems[hash] = el
 	c.memCurBytes += int64(len(cp))

@@ -21,6 +21,26 @@
 (function (root) {
   'use strict';
 
+  const _ambientCrypto = root && root.crypto ? root.crypto : undefined;
+  const crypto = (() => {
+    if (_ambientCrypto && _ambientCrypto.subtle) return _ambientCrypto;
+    if (
+      typeof process !== 'undefined' &&
+      process &&
+      process.versions &&
+      process.versions.node &&
+      typeof require === 'function'
+    ) {
+      try {
+        const nodeCrypto = require('node:' + 'crypto');
+        if (nodeCrypto && nodeCrypto.webcrypto) return nodeCrypto.webcrypto;
+      } catch (_) {
+        // Ignore when node:crypto is unavailable; fall back to ambient crypto.
+      }
+    }
+    return _ambientCrypto;
+  })();
+
   const FIXED_IV_STR = 'Yes,We_Loving_U.'; // engine hardcodes this IV for AES
   const DEFAULT_KEY = 'Yes,We_Loving_U.';
   const SUPPORTED_METHODS = ['AES', 'AES-GCM', 'AES-GCM-DET', 'NONE'];
@@ -29,7 +49,7 @@
   const MAX_PBKDF2_ITERATIONS = 2000000;
   const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
   const MAX_ENTRIES = 200000;
-  const MAX_BLOCK_BYTES = 128 * 1024 * 1024;
+  const MAX_BLOCK_BYTES = 64 * 1024 * 1024;
   const KEY_WRAP_CACHE_MAX = 32;
   const AES_GCM_INFO = 'aran-block-aes-gcm-v1';
   const AES_GCM_DET_ENC_INFO = 'aran-block-aes-gcm-det-enc-v1';

@@ -120,10 +120,15 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 			if len(entries)+len(batch) >= MaxEntries {
 				return nil, nil, fmt.Errorf("block count exceeds maximum (%d)", MaxEntries)
 			}
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
+			srcChunk := buf[:n]
+			if method == "NONE" && n == blockSize {
+				// EncryptBlock("NONE") returns the full-block slice directly without copying;
+				// clone it so subsequent io.ReadFull calls cannot overwrite batch/uploader slices.
+				srcChunk = make([]byte, n)
+				copy(srcChunk, buf[:n])
+			}
 
-			ct, hash, encErr := EncryptBlock(chunk, method, key, blockSize)
+			ct, hash, encErr := EncryptBlock(srcChunk, method, key, blockSize)
 			if encErr != nil {
 				return nil, nil, fmt.Errorf("encrypt block %d: %w", len(entries)+len(batch), encErr)
 			}

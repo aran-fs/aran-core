@@ -442,3 +442,133 @@ func TestDiscoveryFailureSurfacedAsDegradedAndCloseOrdering(t *testing.T) {
 		t.Fatalf("expected discoveryLoop to finish before Unregister ran")
 	}
 }
+
+func TestMarshalBlockResponseToParityAndZeroAlloc(t *testing.T) {
+	sample := bytes.Repeat([]byte("p2p-frag-"), 150) // 1350 bytes <= MaxFragmentDataSize
+	hash := aran.BlockHash(sample)
+
+	expected, err := (&Packet{
+		Type:      MsgBlockResponse,
+		RequestID: 12345,
+		Payload:   EncodeBlockResponsePayload(hash, 7, 42, sample),
+	}).MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+
+	var buf [maxBlockResponseWireLen]byte
+	got, err := MarshalBlockResponseTo(buf[:], 12345, hash, 7, 42, sample)
+	if err != nil {
+		t.Fatalf("MarshalBlockResponseTo: %v", err)
+	}
+	if !bytes.Equal(got, expected) {
+		t.Fatalf("wire mismatch between MarshalBlockResponseTo and Packet.MarshalBinary")
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_, _ = MarshalBlockResponseTo(buf[:], 12345, hash, 7, 42, sample)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs in MarshalBlockResponseTo, got %.1f", allocs)
+	}
+}
+
+func TestPacerAndAuthPrune(t *testing.T) {
+	n := NewNode(Options{Group: "prune-test"})
+	stale := time.Now().Add(-10 * time.Minute)
+	fresh := time.Now().Add(2 * time.Minute)
+
+	n.authMu.Lock()
+	n.authPeers["127.0.0.1:1000"] = stale
+	n.authPeers["127.0.0.1:1001"] = fresh
+	n.authMu.Unlock()
+
+	n.pacerMu.Lock()
+	stalePacer := newTokenBucket(1 << 20)
+	stalePacer.lastAccess = stale
+	freshPacer := newTokenBucket(1 << 20)
+	freshPacer.lastAccess = time.Now()
+	n.pacers["127.0.0.1:1000"] = stalePacer
+	n.pacers["127.0.0.1:1001"] = freshPacer
+	n.pacerMu.Unlock()
+
+	n.liveMu.Lock()
+	n.livePeers["127.0.0.1:1000"] = livePeerEntry{expiresAt: stale}
+	n.livePeers["127.0.0.1:1001"] = livePeerEntry{expiresAt: fresh}
+	n.liveMu.Unlock()
+
+	n.pruneMaps(time.Now())
+
+	n.authMu.RLock()
+	if _, exists := n.authPeers["127.0.0.1:1000"]; exists {
+		t.Fatalf("expected stale authPeer to be pruned")
+	}
+	if _, exists := n.authPeers["127.0.0.1:1001"]; !exists {
+		t.Fatalf("expected fresh authPeer to remain")
+	}
+	n.authMu.RUnlock()
+
+	n.pacerMu.Lock()
+	if _, exists := n.pacers["127.0.0.1:1000"]; exists {
+		t.Fatalf("expected idle pacer to be pruned")
+	}
+	if _, exists := n.pacers["127.0.0.1:1001"]; !exists {
+		t.Fatalf("expected active pacer to remain")
+	}
+	n.pacerMu.Unlock()
+
+	n.liveMu.RLock()
+	if _, exists := n.livePeers["127.0.0.1:1000"]; exists {
+		t.Fatalf("expected expired livePeer to be pruned")
+	}
+	if _, exists := n.livePeers["127.0.0.1:1001"]; !exists {
+		t.Fatalf("expected fresh livePeer to remain")
+	}
+	n.liveMu.RUnlock()
+}
+
+func TestLivePeerCacheReuseAndStaleFallback(t *testing.T) {
+	seederCache := cache.NewTieredCache(2<<20, t.TempDir(), 4<<20)
+	b1 := bytes.Repeat([]byte("block-one-"), 512)
+	b2 := bytes.Repeat([]byte("block-two-"), 512)
+	h1, h2 := aran.BlockHash(b1), aran.BlockHash(b2)
+	seederCache.Put(h1, b1)
+	seederCache.Put(h2, b2)
+
+	seeder := NewNode(Options{
+		Group:        "cache-g",
+		ServeEnabled: true,
+		ServeRateBPS: 32 << 20,
+		LocalStore:   seederCache,
+	})
+	if err := seeder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer seeder.Close()
+
+	seederAddr := loopbackAddr(seeder.ListenAddr(), "127.0.0.1")
+	leecher := NewNode(Options{
+		Group:        "cache-g",
+		StaticPeers:  []string{seederAddr},
+		ServeEnabled: false,
+		Timeout:      5 * time.Second,
+	})
+	if err := leecher.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer leecher.Close()
+
+	got1, err := leecher.FetchBlock(context.Background(), h1)
+	if err != nil || !bytes.Equal(got1, b1) {
+		t.Fatalf("first fetch failed: err=%v", err)
+	}
+	// Verify seeder was cached as a live peer.
+	if cached := leecher.getCachedLivePeers(leecher.collectTargets()); len(cached) != 1 {
+		t.Fatalf("expected 1 cached live peer after first fetch, got %d", len(cached))
+	}
+	// Second fetch should hit live-peer cache without waiting for PING grace period.
+	got2, err := leecher.FetchBlock(context.Background(), h2)
+	if err != nil || !bytes.Equal(got2, b2) {
+		t.Fatalf("second cached fetch failed: err=%v", err)
+	}
+}

@@ -157,4 +157,63 @@ for (const [method, bs] of [
   assert.deepEqual(out, payload);
 }
 
+// 5. Cross-SDK MAX_BLOCK_BYTES parity (64 MiB) & Node 18 missing globalThis.crypto fallback
+{
+  const { normalizeManifest } = await import('../index.mjs');
+  const h = 'B'.repeat(40);
+  const max64MiB = 64 * 1024 * 1024;
+  const okM = normalizeManifest({
+    block_list: [`${h},${max64MiB}`], block_size: max64MiB, method: 'AES', size: max64MiB,
+  });
+  assert.equal(okM.block_size, max64MiB);
+  assert.throws(() => normalizeManifest({
+    block_list: [`${h},${max64MiB + 16}`], block_size: max64MiB + 16, method: 'AES', size: max64MiB + 16,
+  }), /invalid manifest block_size/i);
+
+  // Simulate Node 18 without globalThis.crypto when requiring aran-core.js directly
+  const fs = await import('node:fs');
+  const vm = await import('node:vm');
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const src = fs.readFileSync(new URL('../aran-core.js', import.meta.url), 'utf8');
+  const sandbox = {
+    module: { exports: {} },
+    require: req,
+    process,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    Uint32Array,
+    Int32Array,
+    ArrayBuffer,
+    Map,
+    Promise,
+    Error,
+    Number,
+    String,
+    Math,
+    Object,
+    Array,
+    JSON,
+    btoa,
+    atob,
+    setTimeout,
+    clearTimeout,
+    crypto: undefined,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(src, sandbox, { filename: 'aran-core.js' });
+  const isolated = sandbox.module.exports;
+  const unwrapped = await isolated.unwrapKey({
+    kdf: 'pbkdf2-sha256',
+    salt: 'AAECAwQFBgcICQoLDA0ODw==',
+    iter: 200000,
+    cipher: 'aes-256-gcm',
+    nonce: 'EBESExQVFhcYGRob',
+    wrapped: 'UJbg5Yu45beUpMYenIbw5o7J7mGIQskfQ02p+w==',
+  }, 'hunter2');
+  assert.equal(new TextDecoder().decode(unwrapped), 'my-block-key');
+}
+
 console.log('encrypt.test.mjs: all assertions passed');

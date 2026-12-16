@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -149,4 +150,37 @@ func TestTieredCacheDynamicPercentWatermark(t *testing.T) {
 	if _, ok := c.Get(h4); ok {
 		t.Fatal("expected Put to skip disk write when volume is already over watermark with no evictable cache")
 	}
+}
+
+func TestTieredCacheConcurrentMemGetPutIsolation(t *testing.T) {
+	c := NewTieredCache(2<<20, "", 0)
+	blocks := make([][]byte, 16)
+	hashes := make([]string, len(blocks))
+	for i := range blocks {
+		blocks[i] = bytes.Repeat([]byte{byte(i + 1)}, 64*1024)
+		hashes[i] = aran.BlockHash(blocks[i])
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for round := 0; round < 32; round++ {
+				idx := (worker + round) % len(blocks)
+				c.Put(hashes[idx], blocks[idx])
+				got, ok := c.Get(hashes[idx])
+				if !ok {
+					continue
+				}
+				if !bytes.Equal(got, blocks[idx]) {
+					t.Errorf("block %d content mismatch", idx)
+					return
+				}
+				// Mutate returned slice to verify caller isolation.
+				got[0] ^= 0xff
+			}
+		}(g)
+	}
+	wg.Wait()
 }

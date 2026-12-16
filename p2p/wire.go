@@ -29,6 +29,9 @@ const (
 	MaxFragmentDataSize      = 1400
 	FragmentAll              = uint16(0xFFFF)
 	MaxTransferableBlockSize = 65535 * MaxFragmentDataSize
+
+	blockResponseHeaderSize = 12 + 44
+	maxBlockResponseWireLen = blockResponseHeaderSize + MaxFragmentDataSize
 )
 
 // Packet is the wire-format envelope for Metafile / BlockServer UDP peer packets.
@@ -134,6 +137,27 @@ func EncodeBlockResponsePayload(hash string, fragIdx, totalFrags uint16, fragDat
 	binary.LittleEndian.PutUint16(buf[42:], totalFrags)
 	copy(buf[44:], fragData)
 	return buf
+}
+
+// MarshalBlockResponseTo writes a MsgBlockResponse wire packet directly into dst
+// (length >= 56+len(fragData)) without heap allocations. hashUpper must be 40-char uppercase hex.
+func MarshalBlockResponseTo(dst []byte, reqID uint32, hashUpper string, fragIdx, totalFrags uint16, fragData []byte) ([]byte, error) {
+	if len(hashUpper) != 40 {
+		return nil, errors.New("invalid hash length")
+	}
+	payloadLen := 44 + len(fragData)
+	totalLen := 12 + payloadLen
+	if len(dst) < totalLen {
+		return nil, errors.New("destination buffer too small")
+	}
+	dst[0], dst[1], dst[2], dst[3] = MagicByte0, MagicByte1, PeerVer, MsgBlockResponse
+	binary.LittleEndian.PutUint32(dst[4:8], reqID)
+	binary.LittleEndian.PutUint32(dst[8:12], uint32(payloadLen))
+	copy(dst[12:52], hashUpper)
+	binary.LittleEndian.PutUint16(dst[52:54], fragIdx)
+	binary.LittleEndian.PutUint16(dst[54:56], totalFrags)
+	copy(dst[56:totalLen], fragData)
+	return dst[:totalLen], nil
 }
 
 func DecodeBlockResponsePayload(data []byte) (hash string, fragIdx, totalFrags uint16, fragData []byte, ok bool) {

@@ -52,6 +52,10 @@ func NewReader(ctx context.Context, manifest *Manifest, key []byte, fetcher Bloc
 	if prefetchAhead < 0 {
 		prefetchAhead = 0
 	}
+	maxItems := 8
+	if want := 2*prefetchAhead + 2; want > maxItems {
+		maxItems = want
+	}
 	return &Reader{
 		ctx:           ctx,
 		manifest:      manifest,
@@ -59,7 +63,7 @@ func NewReader(ctx context.Context, manifest *Manifest, key []byte, fetcher Bloc
 		fetcher:       fetcher,
 		prefetchAhead: prefetchAhead,
 		cache:         make(map[string][]byte),
-		maxItems:      8,
+		maxItems:      maxItems,
 		inflight:      make(map[string]*inflightBlock),
 	}
 }

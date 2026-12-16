@@ -372,3 +372,92 @@ func TestEncryptStreamRSAAndUTF8ValidationAndOneByteZeroSentinel(t *testing.T) {
 	}
 }
 
+type countingPool struct {
+	*memPool
+	mu      sync.Mutex
+	fetches map[string]int
+}
+
+func (c *countingPool) FetchBlock(ctx context.Context, hash string) ([]byte, error) {
+	c.mu.Lock()
+	c.fetches[strings.ToUpper(hash)]++
+	c.mu.Unlock()
+	return c.memPool.FetchBlock(ctx, hash)
+}
+
+func TestReaderMaxItemsScalesWithPrefetchAhead(t *testing.T) {
+	pool := &countingPool{memPool: newMemPool(), fetches: make(map[string]int)}
+	// 16 distinct 64-byte blocks (1024 bytes total)
+	data := make([]byte, 16*64)
+	for i := range data {
+		data[i] = byte((i*31 + i/64) & 0xff)
+	}
+	m, _, err := EncryptStream(context.Background(), bytes.NewReader(data), EncryptOptions{
+		Method:    "AES-GCM-DET",
+		BlockSize: 64,
+		Key:       []byte("prefetch-key"),
+	}, pool)
+	if err != nil {
+		t.Fatalf("EncryptStream: %v", err)
+	}
+
+	r := NewReader(context.Background(), m, []byte("prefetch-key"), pool, 12)
+	defer r.Close()
+	if r.maxItems < 2*12+2 {
+		t.Fatalf("expected maxItems >= 2*prefetchAhead+2 (26), got %d", r.maxItems)
+	}
+
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("ReadAll payload mismatch")
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for h, count := range pool.fetches {
+		if count > 1 {
+			t.Fatalf("block %s fetched %d times (cache thrashing under prefetchAhead=12)", h, count)
+		}
+	}
+}
+
+type aliasUploader struct {
+	mu     sync.Mutex
+	blocks map[string][]byte
+}
+
+func (a *aliasUploader) CheckBlocks(_ context.Context, _ []string) (map[string]bool, error) {
+	return nil, nil
+}
+
+func (a *aliasUploader) UploadBlock(_ context.Context, ct []byte) (string, error) {
+	h := BlockHash(ct)
+	// Intentionally retain ct without copying to catch buffer aliasing bugs.
+	a.mu.Lock()
+	a.blocks[h] = ct
+	a.mu.Unlock()
+	return h, nil
+}
+
+func TestEncryptStreamNoneNoBufferAliasing(t *testing.T) {
+	up := &aliasUploader{blocks: make(map[string][]byte)}
+	data := bytes.Repeat([]byte("A"), 64)
+	data = append(data, bytes.Repeat([]byte("B"), 64)...)
+	data = append(data, bytes.Repeat([]byte("C"), 32)...)
+
+	m, _, err := EncryptStream(context.Background(), bytes.NewReader(data), EncryptOptions{
+		Method:    "NONE",
+		BlockSize: 64,
+	}, up)
+	if err != nil {
+		t.Fatalf("EncryptStream NONE: %v", err)
+	}
+	for i, e := range m.BlockList {
+		stored := up.blocks[e.Hash]
+		if gotHash := BlockHash(stored); gotHash != e.Hash {
+			t.Fatalf("block %d aliased/corrupted: hash %s != expected %s", i, gotHash, e.Hash)
+		}
+	}
+}
