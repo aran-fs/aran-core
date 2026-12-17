@@ -32,17 +32,17 @@ internal class AranCipher(private val method: AranMethod, key: ByteArray, privat
             AranMethod.AES, AranMethod.BLOWFISH, AranMethod.NONE -> listOf(blockSize)
             AranMethod.AES_GCM, AranMethod.AES_GCM_DET -> {
                 val framed = blockSize.toLong() + AranCrypto.AES_GCM_OVERHEAD
-                if (framed > AranLimits.MAX_BLOCK_BYTES) throw AranLimitException("AES-GCM ciphertext exceeds SDK limit")
+                if (framed > AranLimits.MAX_CIPHERTEXT_BYTES) throw AranLimitException("AES-GCM ciphertext exceeds SDK limit")
                 listOf(framed.toInt())
             }
             AranMethod.RSA -> listOf(checkNotNull(rsa).ciphertextSize(blockSize))
             AranMethod.SM4 -> {
                 val padded = (blockSize.toLong() / 16 + 1) * 16
                 if (encrypting) {
-                    if (padded > AranLimits.MAX_BLOCK_BYTES) throw AranLimitException("SM4 ciphertext exceeds SDK limit")
+                    if (padded > AranLimits.MAX_SM4_CIPHERTEXT_BYTES) throw AranLimitException("SM4 ciphertext exceeds SDK limit")
                     listOf(padded.toInt())
                 } else buildList {
-                    if (padded <= AranLimits.MAX_BLOCK_BYTES) add(padded.toInt())
+                    if (padded <= AranLimits.MAX_SM4_CIPHERTEXT_BYTES) add(padded.toInt())
                     if (blockSize % 16 == 0) add(blockSize)
                 }
             }

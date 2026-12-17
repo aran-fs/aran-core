@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"bytes"
 	"container/list"
 	"os"
 	"path/filepath"
@@ -109,7 +110,8 @@ func (c *TieredCache) Get(hash string) ([]byte, bool) {
 				c.putMem(hash, raw)
 				return raw, true
 			}
-			_ = os.Remove(p)
+			// ARAN-FORMAT.md §3: treat local mismatch as a miss; never unlink based on stale
+			// read results because a concurrent writer may already have repaired the path.
 		}
 		c.diskMisses.Add(1)
 	}
@@ -119,6 +121,9 @@ func (c *TieredCache) Get(hash string) ([]byte, bool) {
 func (c *TieredCache) Put(hash string, data []byte) {
 	hash = strings.ToUpper(strings.TrimSpace(hash))
 	if aran.ValidateHash(hash) != nil {
+		return
+	}
+	if aran.BlockHash(data) != hash {
 		return
 	}
 	c.putMem(hash, data)
@@ -171,8 +176,10 @@ func (c *TieredCache) putDisk(hash string, data []byte) {
 		return
 	}
 	dest := filepath.Join(c.diskDir, hash)
-	if _, err := os.Stat(dest); err == nil {
-		return
+	if fi, err := os.Stat(dest); err == nil && fi.Mode().IsRegular() && fi.Size() == int64(len(data)) {
+		if existing, rerr := os.ReadFile(dest); rerr == nil && bytes.Equal(existing, data) {
+			return
+		}
 	}
 
 	c.diskMu.Lock()

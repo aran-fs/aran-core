@@ -16,10 +16,11 @@ var DefaultKey = []byte("Yes,We_Loving_U.")
 
 // DefaultBlockSize is the standard manifest block size (4 MiB).
 const (
-	DefaultBlockSize = 4 * 1024 * 1024
-	MaxManifestBytes = 16 * 1024 * 1024
-	MaxBlockBytes    = 64 * 1024 * 1024
-	MaxEntries       = 200_000
+	DefaultBlockSize   = 4 * 1024 * 1024
+	MaxManifestBytes   = 16 * 1024 * 1024
+	MaxBlockBytes      = 64 * 1024 * 1024
+	MaxCiphertextBytes = MaxBlockBytes + 28 // 64 MiB plaintext + 12-byte GCM nonce + 16-byte tag
+	MaxEntries         = 200_000
 )
 
 var ErrBlockIntegrity = errors.New("block hash mismatch")
@@ -80,8 +81,7 @@ func parseNonNegDecimal(s string) (int, error) {
 }
 
 func parseEntrySizeOffset(spec string) (dataSize, offset int, err error) {
-	s := strings.TrimSpace(spec)
-	atParts := strings.Split(s, "@")
+	atParts := strings.Split(spec, "@")
 	if len(atParts) > 2 {
 		return 0, 0, fmt.Errorf("invalid size[@offset] token %q", spec)
 	}
@@ -152,7 +152,7 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("invalid block_list entry %q", entry)
 		}
-		hash := strings.TrimSpace(parts[0])
+		hash := parts[0]
 		if err := ValidateHash(hash); err != nil {
 			return nil, err
 		}
@@ -192,8 +192,8 @@ func ParseManifest(raw []byte) (*Manifest, error) {
 		if *wire.Size < 0 {
 			return nil, fmt.Errorf("invalid .Aran manifest: negative size")
 		}
-		if *wire.Size != sumSize {
-			return nil, fmt.Errorf("invalid .Aran manifest: declared size %d != sum of block sizes %d", *wire.Size, sumSize)
+		if *wire.Size > sumSize {
+			return nil, fmt.Errorf("invalid .Aran manifest: declared size %d exceeds sum of block sizes %d", *wire.Size, sumSize)
 		}
 		m.Size = *wire.Size
 	} else {
@@ -224,6 +224,7 @@ func (m *Manifest) Marshal() ([]byte, error) {
 	if len(m.BlockList) > 1 {
 		minDS = 1
 	}
+	var sumSize int64
 	for i, e := range m.BlockList {
 		if err := ValidateHash(e.Hash); err != nil {
 			return nil, err
@@ -237,11 +238,15 @@ func (m *Manifest) Marshal() ([]byte, error) {
 		if i < lastIdx && e.DataSize != bs && e.Offset == 0 {
 			return nil, fmt.Errorf("cannot marshal un-offset short interior block %d (data_size=%d < block_size=%d)", i, e.DataSize, bs)
 		}
+		sumSize += int64(e.DataSize)
 		if e.Offset > 0 {
 			list[i] = fmt.Sprintf("%s,%d@%d", strings.ToUpper(e.Hash), e.DataSize, e.Offset)
 		} else {
 			list[i] = fmt.Sprintf("%s,%d", strings.ToUpper(e.Hash), e.DataSize)
 		}
+	}
+	if m.Size < 0 || m.Size > sumSize {
+		return nil, fmt.Errorf("cannot marshal manifest with size %d outside 0..%d", m.Size, sumSize)
 	}
 	wire := struct {
 		BlockList []string `json:"block_list"`

@@ -1168,10 +1168,11 @@ func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePee
 	}
 
 	var (
-		totalFrags   int
-		frags        [][]byte
-		received     int
-		holders      []*net.UDPAddr
+		totalFrags    int
+		frags         [][]byte
+		received      int
+		receivedBytes int
+		holders       []*net.UDPAddr
 		holderSet    = make(map[string]bool)
 		inflight     = make(map[int]time.Time)
 		nextToAsk    = 1
@@ -1241,7 +1242,6 @@ func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePee
 				}
 
 			case MsgBlockResponse:
-				const maxReassemblyBytes = 64 << 20
 				rHash, idx, tot, fragData, ok := DecodeBlockResponsePayload(msg.pkt.Payload)
 				if !ok || rHash != hash || tot == 0 || int(idx) >= int(tot) {
 					continue
@@ -1249,7 +1249,7 @@ func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePee
 				if len(fragData) == 0 || len(fragData) > MaxFragmentDataSize {
 					continue
 				}
-				if int64(tot)*int64(MaxFragmentDataSize) > maxReassemblyBytes {
+				if !reassemblyTotalAllowed(int(tot)) {
 					continue
 				}
 				lastRx = time.Now()
@@ -1266,18 +1266,19 @@ func (n *Node) fetchFromLivePeers(fetchCtx context.Context, hash string, livePee
 					continue
 				}
 				if frags[idx] == nil {
+					if !reassemblyBytesAllowed(receivedBytes, len(fragData)) {
+						continue
+					}
 					// UnmarshalPacket already owns an independent copy of pkt.Payload, so fragData needs no second copy.
 					frags[idx] = fragData
 					received++
+					receivedBytes += len(fragData)
 					n.bytesDownloaded.Add(int64(len(fragData)))
 				}
 				delete(inflight, int(idx))
 
 				if received == totalFrags {
-					totalLen := 0
-					for _, f := range frags {
-						totalLen += len(f)
-					}
+					totalLen := receivedBytes
 					out := make([]byte, 0, totalLen)
 					for _, f := range frags {
 						out = append(out, f...)
@@ -1501,6 +1502,21 @@ type tokenBucket struct {
 	tokens     float64
 	last       time.Time
 	lastAccess time.Time
+}
+
+const (
+	// maxReassemblyBytes caps a single reassembled ciphertext block (64 MiB plaintext + 28 B AEAD overhead).
+	maxReassemblyBytes = aran.MaxCiphertextBytes
+	// maxReassemblyFrags is ceil(maxReassemblyBytes / MaxFragmentDataSize), allowing a short final fragment (<1400 B).
+	maxReassemblyFrags = (maxReassemblyBytes + MaxFragmentDataSize - 1) / MaxFragmentDataSize
+)
+
+func reassemblyTotalAllowed(tot int) bool {
+	return tot > 0 && tot <= maxReassemblyFrags
+}
+
+func reassemblyBytesAllowed(receivedBytes, fragLen int) bool {
+	return fragLen > 0 && fragLen <= MaxFragmentDataSize && receivedBytes+fragLen <= maxReassemblyBytes
 }
 
 func newTokenBucket(rate int64) *tokenBucket {

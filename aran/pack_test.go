@@ -80,6 +80,13 @@ func TestCanonicalPackedSubblockVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	var doc struct {
+		AESCBC struct {
+			Key           string `json:"key"`
+			BlockSize     int    `json:"block_size"`
+			PlaintextHex  string `json:"plaintext_hex"`
+			CiphertextHex string `json:"ciphertext_hex"`
+			SHA1          string `json:"sha1"`
+		} `json:"aes_cbc"`
 		Packed struct {
 			Key       string `json:"key"`
 			Method    string `json:"method"`
@@ -102,7 +109,26 @@ func TestCanonicalPackedSubblockVector(t *testing.T) {
 				RangeEnd         int64    `json:"range_end"`
 				RangeExpectedHex string   `json:"range_expected_hex"`
 			} `json:"split_tail"`
+			TruncatedExplicit struct {
+				BlockList   []string `json:"block_list"`
+				Size        int64    `json:"size"`
+				ExpectedHex string   `json:"expected_hex"`
+			} `json:"truncated_explicit_size"`
+			TruncatedPacked struct {
+				BlockList   []string `json:"block_list"`
+				Size        int64    `json:"size"`
+				ExpectedHex string   `json:"expected_hex"`
+			} `json:"truncated_packed"`
+			ZeroSentinel struct {
+				BlockList   []string `json:"block_list"`
+				Size        int64    `json:"size"`
+				ExpectedHex string   `json:"expected_hex"`
+			} `json:"zero_size_sentinel"`
 		} `json:"packed_subblock"`
+		InvalidManifests []struct {
+			Name     string          `json:"name"`
+			Manifest json.RawMessage `json:"manifest"`
+		} `json:"invalid_manifests"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
@@ -164,6 +190,41 @@ func TestCanonicalPackedSubblockVector(t *testing.T) {
 	wantRange, _ := hex.DecodeString(doc.Packed.SplitTail.RangeExpectedHex)
 	if !bytes.Equal(rngBuf, wantRange) {
 		t.Fatalf("split range got %x want %x", rngBuf, wantRange)
+	}
+
+	// Deterministic AES-CBC full-block canonical vector
+	aesPT, _ := hex.DecodeString(doc.AESCBC.PlaintextHex)
+	aesCT, aesHash, err := EncryptBlock(aesPT, "AES", []byte(doc.AESCBC.Key), doc.AESCBC.BlockSize)
+	if err != nil {
+		t.Fatalf("aes_cbc EncryptBlock: %v", err)
+	}
+	if hex.EncodeToString(aesCT) != doc.AESCBC.CiphertextHex || aesHash != doc.AESCBC.SHA1 {
+		t.Fatalf("aes_cbc vector mismatch: hash=%s want=%s", aesHash, doc.AESCBC.SHA1)
+	}
+
+	// Explicit-size truncation & zero sentinel shared vectors
+	for _, tc := range []struct {
+		name string
+		bl   []string
+		sz   int64
+		hex  string
+	}{
+		{"truncated_explicit_size", doc.Packed.TruncatedExplicit.BlockList, doc.Packed.TruncatedExplicit.Size, doc.Packed.TruncatedExplicit.ExpectedHex},
+		{"truncated_packed", doc.Packed.TruncatedPacked.BlockList, doc.Packed.TruncatedPacked.Size, doc.Packed.TruncatedPacked.ExpectedHex},
+		{"zero_size_sentinel", doc.Packed.ZeroSentinel.BlockList, doc.Packed.ZeroSentinel.Size, doc.Packed.ZeroSentinel.ExpectedHex},
+	} {
+		_, got := readManifest(tc.bl, tc.sz)
+		want, _ := hex.DecodeString(tc.hex)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s got %x want %x", tc.name, got, want)
+		}
+	}
+
+	// Shared invalid manifests must all be rejected
+	for _, bad := range doc.InvalidManifests {
+		if _, err := ParseManifest(bad.Manifest); err == nil {
+			t.Fatalf("expected invalid_manifest %q to be rejected", bad.Name)
+		}
 	}
 }
 

@@ -42,34 +42,14 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	embedModes := 0
-	if len(opts.WrapKEMPublicKey) > 0 {
-		embedModes++
-	}
-	if len(opts.WrapPassword) > 0 {
-		embedModes++
-	}
-	if opts.EmbedPlainKey {
-		embedModes++
-	}
-	if embedModes > 1 {
-		return nil, nil, errors.New("EmbedPlainKey, WrapPassword, and WrapKEMPublicKey are mutually exclusive")
-	}
-
-	method := strings.ToUpper(strings.TrimSpace(opts.Method))
-	if method == "" {
-		method = "AES"
-	}
-	blockSize := opts.BlockSize
-	if blockSize <= 0 {
-		blockSize = DefaultBlockSize
-	}
-	if blockSize > MaxBlockBytes {
-		return nil, nil, fmt.Errorf("block_size %d exceeds maximum %d", blockSize, MaxBlockBytes)
+	method, blockSize, err := normalizeEncryptOptionsMeta(opts)
+	if err != nil {
+		return nil, nil, err
 	}
 	key := opts.Key
+	wrapping := len(opts.WrapPassword) > 0 || len(opts.WrapKEMPublicKey) > 0
 	if len(key) == 0 {
-		if len(opts.WrapPassword) > 0 || len(opts.WrapKEMPublicKey) > 0 {
+		if wrapping {
 			if method == "RSA" {
 				return nil, nil, errors.New("explicit RSA private key is required when wrapping RSA manifests")
 			}
@@ -80,6 +60,11 @@ func EncryptStream(ctx context.Context, src io.Reader, opts EncryptOptions, uplo
 			key = rnd
 		} else {
 			key = DefaultKey
+		}
+	}
+	if method == "RSA" && (wrapping || opts.EmbedPlainKey) {
+		if err := validateRSAWrapOrEmbedKey(key, wrapping); err != nil {
+			return nil, nil, err
 		}
 	}
 

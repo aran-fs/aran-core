@@ -5,6 +5,8 @@ import java.io.IOException
 object AranLimits {
     const val MAX_MANIFEST_BYTES = 16 * 1024 * 1024
     const val MAX_BLOCK_BYTES = 64 * 1024 * 1024
+    const val MAX_CIPHERTEXT_BYTES = MAX_BLOCK_BYTES + 28 // 64 MiB plaintext + 12-byte GCM nonce + 16-byte tag
+    internal const val MAX_SM4_CIPHERTEXT_BYTES = MAX_BLOCK_BYTES + 16
     const val MAX_RANGE_BYTES = 64 * 1024 * 1024
     const val MAX_ENTRIES = 200_000
     const val MAX_KEY_BYTES = 4096

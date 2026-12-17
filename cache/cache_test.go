@@ -184,3 +184,74 @@ func TestTieredCacheConcurrentMemGetPutIsolation(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTieredCacheRejectsCorruptPutAndRepairsCorruptDiskConcurrently(t *testing.T) {
+	// 1. Memory-only path: putting wrong bytes under h must not poison cache; subsequent valid Put must succeed.
+	good := []byte("ok")
+	h := aran.BlockHash(good)
+	memOnly := NewTieredCache(32, "", 0)
+	memOnly.Put(h, []byte("err"))
+	if got, ok := memOnly.Get(h); ok {
+		t.Fatalf("expected corrupt memory Put to be rejected, got %q", got)
+	}
+	memOnly.Put(h, good)
+	if got, ok := memOnly.Get(h); !ok || !bytes.Equal(got, good) {
+		t.Fatalf("expected valid memory Put after bad Put to hit %q, got ok=%v data=%q", good, ok, got)
+	}
+
+	// 2. Disk path: pre-existing corrupt file on disk is a miss (not unlinked), and Put atomically repairs it.
+	dir := t.TempDir()
+	c := NewTieredCache(0, dir, 1<<20)
+	diskPath := filepath.Join(dir, h)
+	if err := os.WriteFile(diskPath, []byte("corrupt-on-disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.Get(h); ok {
+		t.Fatal("expected corrupt disk entry to miss")
+	}
+	// Per ARAN-FORMAT.md §3, Get must not unlink based on stale read results.
+	if _, err := os.Stat(diskPath); err != nil {
+		t.Fatalf("expected Get not to unlink corrupt disk entry: %v", err)
+	}
+	// Put must atomically replace the existing corrupt file instead of skipping on os.Stat == nil.
+	c.Put(h, good)
+	if got, ok := c.Get(h); !ok || !bytes.Equal(got, good) {
+		t.Fatalf("expected Put to repair corrupt disk entry, got ok=%v data=%q", ok, got)
+	}
+
+	// 3. Concurrent readers, corrupt writers, and valid repair writers must never return corrupt bytes or race.
+	dir2 := t.TempDir()
+	c2 := NewTieredCache(4096, dir2, 1<<20)
+	validPayload := bytes.Repeat([]byte("repaired-valid-block-"), 16)
+	vh := aran.BlockHash(validPayload)
+	if err := os.WriteFile(filepath.Join(dir2, vh), []byte("bad-initial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				if id%3 == 0 {
+					c2.Put(vh, []byte("bad-attempt"))
+				} else if id%3 == 1 {
+					c2.Put(vh, validPayload)
+				} else {
+					if got, ok := c2.Get(vh); ok && !bytes.Equal(got, validPayload) {
+						t.Errorf("concurrent Get returned corrupt bytes: len=%d", len(got))
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// After concurrent repair, cache must hold validPayload.
+	c2.Put(vh, validPayload)
+	if got, ok := c2.Get(vh); !ok || !bytes.Equal(got, validPayload) {
+		t.Fatalf("final Get after concurrent repair failed: ok=%v", ok)
+	}
+}

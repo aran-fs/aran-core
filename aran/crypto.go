@@ -536,15 +536,49 @@ func decryptAESGCM(ciphertext, key []byte, blockSize, fileBlockSize int, determi
 	return truncatePadding(plain, fileBlockSize), nil
 }
 
+// ValidateMethodBlockSize checks that method is supported and blockSize satisfies
+// the cipher's alignment and range constraints for writing per ARAN-FORMAT.md §4.1.
+func ValidateMethodBlockSize(method string, blockSize int) error {
+	if blockSize <= 0 || blockSize > MaxBlockBytes {
+		return fmt.Errorf("block_size %d out of range 1..%d", blockSize, MaxBlockBytes)
+	}
+	m := strings.ToUpper(strings.TrimSpace(method))
+	switch m {
+	case "AES", "":
+		if blockSize%aes.BlockSize != 0 {
+			return fmt.Errorf("AES requires block_size to be a positive multiple of %d, got %d", aes.BlockSize, blockSize)
+		}
+	case "BLOWFISH":
+		if blockSize%blowfish.BlockSize != 0 {
+			return fmt.Errorf("BLOWFISH requires block_size to be a positive multiple of %d, got %d", blowfish.BlockSize, blockSize)
+		}
+	case "SM4":
+		if blockSize%16 != 0 {
+			return fmt.Errorf("SM4 raw ECB requires block_size to be a positive multiple of 16, got %d", blockSize)
+		}
+	case "AES-GCM", "AES-GCM-DET", "RSA", "NONE":
+		// Any positive block_size <= MaxBlockBytes is valid.
+	default:
+		return fmt.Errorf("unsupported cipher method %q", method)
+	}
+	return nil
+}
+
 // EncryptBlock encrypts a single plaintext chunk according to ARAN-FORMAT.md.
 func EncryptBlock(data []byte, method string, key []byte, blockSize int) (ciphertext []byte, hash string, err error) {
 	if len(data) == 0 {
 		return nil, "", fmt.Errorf("empty plaintext")
 	}
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if err := ValidateMethodBlockSize(m, blockSize); err != nil {
+		return nil, "", err
+	}
+	if len(data) > blockSize {
+		return nil, "", fmt.Errorf("plaintext length %d exceeds block_size %d", len(data), blockSize)
+	}
 	if len(key) == 0 {
 		key = DefaultKey
 	}
-	m := strings.ToUpper(strings.TrimSpace(method))
 	var ct []byte
 	switch m {
 	case "AES", "":
@@ -579,9 +613,6 @@ func EncryptBlock(data []byte, method string, key []byte, blockSize int) (cipher
 			block.Encrypt(ct[i:i+bs], padded[i:i+bs])
 		}
 	case "SM4":
-		if blockSize <= 0 || blockSize%16 != 0 {
-			return nil, "", fmt.Errorf("SM4 raw ECB requires block_size to be a positive multiple of 16, got %d", blockSize)
-		}
 		block, err := newSM4Cipher(deriveKey(key, 16))
 		if err != nil {
 			return nil, "", err
@@ -624,6 +655,9 @@ func DecryptBlockWithBlockSize(ciphertext []byte, method string, key []byte, blo
 		if len(ciphertext)%aes.BlockSize != 0 {
 			return nil, fmt.Errorf("ciphertext length %d not aligned to AES block size", len(ciphertext))
 		}
+		if blockSize > 0 && len(ciphertext) != blockSize {
+			return nil, fmt.Errorf("AES ciphertext length %d != block_size %d", len(ciphertext), blockSize)
+		}
 		block, err := aes.NewCipher(deriveKey(key, 32))
 		if err != nil {
 			return nil, err
@@ -640,6 +674,9 @@ func DecryptBlockWithBlockSize(ciphertext []byte, method string, key []byte, blo
 		if len(ciphertext)%blowfish.BlockSize != 0 {
 			return nil, fmt.Errorf("ciphertext length %d not aligned to Blowfish block size", len(ciphertext))
 		}
+		if blockSize > 0 && len(ciphertext) != blockSize {
+			return nil, fmt.Errorf("BLOWFISH ciphertext length %d != block_size %d", len(ciphertext), blockSize)
+		}
 		block, err := blowfish.NewCipher(deriveKeyBlowfish(key))
 		if err != nil {
 			return nil, err
@@ -654,6 +691,14 @@ func DecryptBlockWithBlockSize(ciphertext []byte, method string, key []byte, blo
 		if len(ciphertext)%16 != 0 {
 			return nil, fmt.Errorf("ciphertext length %d not aligned to SM4 block size", len(ciphertext))
 		}
+		pkcs7Len := ((blockSize / 16) + 1) * 16
+		if blockSize > 0 {
+			validRaw := blockSize%16 == 0 && len(ciphertext) == blockSize
+			validPKCS7 := len(ciphertext) == pkcs7Len
+			if !validRaw && !validPKCS7 {
+				return nil, fmt.Errorf("SM4 ciphertext length %d != expected %d or %d", len(ciphertext), blockSize, pkcs7Len)
+			}
+		}
 		block, err := newSM4Cipher(deriveKey(key, 16))
 		if err != nil {
 			return nil, err
@@ -663,7 +708,7 @@ func DecryptBlockWithBlockSize(ciphertext []byte, method string, key []byte, blo
 			block.Decrypt(pt[i:i+16], ciphertext[i:i+16])
 		}
 		// ARAN-FORMAT.md §4.5: distinguish Python PKCS#7 framing (16*(B/16+1)) from Go raw ECB (B).
-		if blockSize > 0 && len(ciphertext) == ((blockSize/16)+1)*16 {
+		if blockSize > 0 && len(ciphertext) == pkcs7Len {
 			padLen := int(pt[len(pt)-1])
 			if padLen < 1 || padLen > 16 || len(pt)-padLen != blockSize {
 				return nil, fmt.Errorf("invalid SM4 PKCS#7 padding length %d (wrong key?)", padLen)
@@ -677,8 +722,11 @@ func DecryptBlockWithBlockSize(ciphertext []byte, method string, key []byte, blo
 		}
 		return truncatePadding(pt, fileBlockSize), nil
 	case "RSA":
-		return decryptRSA(ciphertext, key, fileBlockSize)
+		return decryptRSA(ciphertext, key, blockSize, fileBlockSize)
 	case "NONE":
+		if blockSize > 0 && len(ciphertext) != blockSize {
+			return nil, fmt.Errorf("NONE block length %d != block_size %d", len(ciphertext), blockSize)
+		}
 		return truncatePadding(ciphertext, fileBlockSize), nil
 	default:
 		return nil, fmt.Errorf("unsupported cipher method %q", method)
@@ -687,30 +735,75 @@ func DecryptBlockWithBlockSize(ciphertext []byte, method string, key []byte, blo
 
 func byteSize(n *big.Int) int { return (n.BitLen() + 7) / 8 }
 
+func parseRSAPrivateKeyPEM(key []byte) (*rsa.PrivateKey, error) {
+	blk, _ := pem.Decode(key)
+	if blk == nil {
+		return nil, fmt.Errorf("invalid RSA private key PEM")
+	}
+	if p1, err := x509.ParsePKCS1PrivateKey(blk.Bytes); err == nil {
+		return p1, nil
+	} else if p2, err2 := x509.ParsePKCS8PrivateKey(blk.Bytes); err2 == nil {
+		priv, ok := p2.(*rsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("not an RSA private key")
+		}
+		return priv, nil
+	} else {
+		return nil, fmt.Errorf("parse RSA private key: %w", err)
+	}
+}
+
+func parseRSAPublicOrPrivateKeyPEM(key []byte) (*rsa.PublicKey, error) {
+	blk, _ := pem.Decode(key)
+	if blk == nil {
+		return nil, fmt.Errorf("invalid RSA key PEM")
+	}
+	if p1, err := x509.ParsePKCS1PublicKey(blk.Bytes); err == nil {
+		return p1, nil
+	}
+	if p2, err := x509.ParsePKIXPublicKey(blk.Bytes); err == nil {
+		if pub, ok := p2.(*rsa.PublicKey); ok {
+			return pub, nil
+		}
+		return nil, fmt.Errorf("not an RSA public key")
+	}
+	if priv, err := parseRSAPrivateKeyPEM(key); err == nil {
+		return &priv.PublicKey, nil
+	}
+	return nil, fmt.Errorf("parse RSA public or private key PEM failed")
+}
+
+func validateRSAWrapOrEmbedKey(key []byte, wrapping bool) error {
+	if len(key) == 0 || string(key) == string(DefaultKey) {
+		if wrapping {
+			return fmt.Errorf("explicit RSA private key PEM is required when wrapping RSA manifests")
+		}
+		return nil
+	}
+	if _, err := parseRSAPrivateKeyPEM(key); err != nil {
+		return fmt.Errorf("wrapping or embedding an RSA manifest requires an RSA private key PEM: %w", err)
+	}
+	return nil
+}
+
 func encryptRSA(plaintext, key []byte, blockSize int) ([]byte, error) {
 	if len(key) == 0 || string(key) == string(DefaultKey) {
 		key = DefaultRSAKey
 	}
-	blk, _ := pem.Decode(key)
-	if blk == nil {
-		return nil, fmt.Errorf("invalid RSA public key PEM")
+	pub, err := parseRSAPublicOrPrivateKeyPEM(key)
+	if err != nil {
+		return nil, err
 	}
-	var pub *rsa.PublicKey
-	if p1, err := x509.ParsePKCS1PublicKey(blk.Bytes); err == nil {
-		pub = p1
-	} else if p2, err2 := x509.ParsePKIXPublicKey(blk.Bytes); err2 == nil {
-		var ok bool
-		if pub, ok = p2.(*rsa.PublicKey); !ok {
-			return nil, fmt.Errorf("not an RSA public key")
-		}
-	} else {
-		return nil, fmt.Errorf("parse RSA public key: %w", err)
-	}
-	padded := padToBlockSize(plaintext, blockSize, 1)
-	chunkSize := byteSize(pub.N) - 11
+	modBytes := byteSize(pub.N)
+	chunkSize := modBytes - 11
 	if chunkSize <= 0 {
 		return nil, fmt.Errorf("RSA key too small")
 	}
+	expectedCT := ((int64(blockSize) + int64(chunkSize) - 1) / int64(chunkSize)) * int64(modBytes)
+	if expectedCT > MaxBlockBytes {
+		return nil, fmt.Errorf("RSA ciphertext size %d exceeds maximum %d", expectedCT, MaxBlockBytes)
+	}
+	padded := padToBlockSize(plaintext, blockSize, 1)
 	var out []byte
 	for off := 0; off < len(padded); off += chunkSize {
 		end := off + chunkSize
@@ -726,36 +819,40 @@ func encryptRSA(plaintext, key []byte, blockSize int) ([]byte, error) {
 	return out, nil
 }
 
-func decryptRSA(ciphertext, key []byte, fileBlockSize int) ([]byte, error) {
+func decryptRSA(ciphertext, key []byte, blockSize, fileBlockSize int) ([]byte, error) {
 	if len(key) == 0 || string(key) == string(DefaultKey) {
 		key = DefaultRSAPrivateKey
 	}
-	blk, _ := pem.Decode(key)
-	if blk == nil {
-		return nil, fmt.Errorf("invalid RSA private key PEM")
+	priv, err := parseRSAPrivateKeyPEM(key)
+	if err != nil {
+		return nil, err
 	}
-	var priv *rsa.PrivateKey
-	if p1, err := x509.ParsePKCS1PrivateKey(blk.Bytes); err == nil {
-		priv = p1
-	} else if p2, err2 := x509.ParsePKCS8PrivateKey(blk.Bytes); err2 == nil {
-		var ok bool
-		if priv, ok = p2.(*rsa.PrivateKey); !ok {
-			return nil, fmt.Errorf("not an RSA private key")
+	modBytes := byteSize(priv.N)
+	plainChunk := modBytes - 11
+	if modBytes <= 0 || plainChunk <= 0 {
+		return nil, fmt.Errorf("RSA key too small")
+	}
+	if blockSize > 0 {
+		expectedCT := ((int64(blockSize) + int64(plainChunk) - 1) / int64(plainChunk)) * int64(modBytes)
+		if expectedCT > MaxBlockBytes {
+			return nil, fmt.Errorf("RSA ciphertext size %d exceeds maximum %d", expectedCT, MaxBlockBytes)
 		}
-	} else {
-		return nil, fmt.Errorf("parse RSA private key: %w", err)
-	}
-	chunkSize := byteSize(priv.N)
-	if chunkSize <= 0 || len(ciphertext)%chunkSize != 0 {
+		if int64(len(ciphertext)) != expectedCT {
+			return nil, fmt.Errorf("invalid RSA ciphertext length %d != expected %d", len(ciphertext), expectedCT)
+		}
+	} else if len(ciphertext)%modBytes != 0 {
 		return nil, fmt.Errorf("invalid RSA ciphertext length %d", len(ciphertext))
 	}
 	var out []byte
-	for off := 0; off < len(ciphertext); off += chunkSize {
-		pt, err := rsa.DecryptPKCS1v15(nil, priv, ciphertext[off:off+chunkSize])
+	for off := 0; off < len(ciphertext); off += modBytes {
+		pt, err := rsa.DecryptPKCS1v15(nil, priv, ciphertext[off:off+modBytes])
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, pt...)
+	}
+	if blockSize > 0 && len(out) != blockSize {
+		return nil, fmt.Errorf("decrypted RSA block length %d != block_size %d", len(out), blockSize)
 	}
 	return truncatePadding(out, fileBlockSize), nil
 }

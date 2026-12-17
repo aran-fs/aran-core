@@ -73,10 +73,19 @@ function toHex(u8) {
 {
   const lowerHash = 'ab'.repeat(20);
   const upperHash = lowerHash.toUpperCase();
-  const ent = parseBlockEntry(`${lowerHash},128,ignored-extra-field,more`, 256, false);
+  const ent = parseBlockEntry(`${lowerHash},128`, 256, false);
   assert.equal(ent.hash, upperHash);
   assert.equal(ent.dataSize, 128);
   assert.equal(ent.ds, 128);
+  assert.equal(ent.offset, 0);
+  const entZeroOff = parseBlockEntry(`${lowerHash},128@0`, 256, false);
+  assert.equal(entZeroOff.hash, upperHash);
+  assert.equal(entZeroOff.dataSize, 128);
+  assert.equal(entZeroOff.offset, 0);
+  assert.throws(
+    () => parseBlockEntry(`${lowerHash},128,ignored-extra-field,more`, 256, false),
+    /data_size/i
+  );
 
   assert.throws(
     () => normalizeManifest({ block_list: [], block_size: 16, method: 'AES-GCM', size: 0 }),
@@ -93,12 +102,22 @@ function toHex(u8) {
     /data_size/i
   );
   const zeroManifest = normalizeManifest({
-    block_list: [`${lowerHash},0,extra`],
+    block_list: [`${lowerHash},0`],
     block_size: 32,
     method: 'AES-GCM',
     size: 0,
   });
   assert.equal(zeroManifest.size, 0);
+  assert.throws(
+    () =>
+      normalizeManifest({
+        block_list: [`${lowerHash},0,extra`],
+        block_size: 32,
+        method: 'AES-GCM',
+        size: 0,
+      }),
+    /data_size/i
+  );
 }
 
 // 3. Mutually exclusive wrap options and 0-byte sentinel roundtrip
@@ -268,6 +287,9 @@ function toHex(u8) {
   for (const [label, node, hasRange] of [
     ['single_slice', vp.single_slice, false],
     ['split_tail', vp.split_tail, true],
+    ['truncated_explicit_size', vp.truncated_explicit_size, false],
+    ['truncated_packed', vp.truncated_packed, false],
+    ['zero_size_sentinel', vp.zero_size_sentinel, false],
   ]) {
     const r = createReader(
       { block_list: node.block_list, block_size: vp.block_size, method: vp.method, size: node.size },
@@ -289,15 +311,47 @@ function toHex(u8) {
 
   const h1 = vp.blocks[0].sha1;
   const h2 = vp.blocks[1].sha1;
+  // Valid explicit @0 is accepted on read
+  const zeroOffNorm = normalizeManifest({
+    block_list: [`${h1},10@0`],
+    block_size: 32,
+    method: 'AES',
+    size: 10,
+  });
+  assert.equal(zeroOffNorm.size, 10);
+
   for (const bad of [
     { block_list: [`${h1},10@23`], block_size: 32, method: 'AES', size: 10 },
     { block_list: [`${h1},0@1`], block_size: 32, method: 'AES-GCM', size: 0 },
     { block_list: [`${h1},10`, `${h2},5`], block_size: 32, method: 'AES', size: 15 },
     { block_list: [`${h1},10@+1`], block_size: 32, method: 'AES', size: 10 },
     { block_list: [`${h1},10@-1`], block_size: 32, method: 'AES', size: 10 },
+    { block_list: [`${h1},+10`], block_size: 32, method: 'AES', size: 10 },
+    { block_list: [`${h1},-10`], block_size: 32, method: 'AES', size: 10 },
+    { block_list: [`${h1},10@`], block_size: 32, method: 'AES', size: 10 },
     { block_list: [`${h1},10@1@2`], block_size: 32, method: 'AES', size: 10 },
+    { block_list: [`${h1},4,8`], block_size: 32, method: 'NONE', size: 4 },
+    { block_list: [`${h1}, 4`], block_size: 32, method: 'NONE', size: 4 },
+    { block_list: [`${h1},4 `], block_size: 32, method: 'NONE', size: 4 },
+    { block_list: [`${h1},4 @0`], block_size: 32, method: 'NONE', size: 4 },
+    { block_list: [`${h1},4@ 0`], block_size: 32, method: 'NONE', size: 4 },
+    { block_list: [`${h1},4@0 `], block_size: 32, method: 'NONE', size: 4 },
+    { block_list: [` ${h1},4`], block_size: 32, method: 'NONE', size: 4 },
+    { block_list: [`${h1} ,4`], block_size: 32, method: 'NONE', size: 4 },
   ]) {
-    assert.throws(() => normalizeManifest(bad), /./);
+    assert.throws(() => normalizeManifest(bad), /./, JSON.stringify(bad.block_list));
+  }
+  // Shared AES-CBC full-block deterministic vector & invalid_manifests
+  {
+    const va = vectors.aes_cbc;
+    const encAes = makeEncryptor('AES', va.key);
+    const ctAes = await encAes(fromHex(va.plaintext_hex), va.block_size);
+    assert.equal(toHex(ctAes), va.ciphertext_hex);
+    assert.equal(await sha1Hex(ctAes), va.sha1);
+
+    for (const item of vectors.invalid_manifests) {
+      assert.throws(() => normalizeManifest(item.manifest), /./, item.name);
+    }
   }
 }
 

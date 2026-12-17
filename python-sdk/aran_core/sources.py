@@ -84,11 +84,11 @@ class HttpBlockSource(BlockSource):
                 if status != 200:
                     raise OSError(f"HTTP {status} fetching block {norm}")
                 cl = resp.headers.get("Content-Length")
-                if cl is not None and cl.strip().isdigit() and int(cl.strip()) > engine.MAX_BLOCK_BYTES:
-                    raise ValueError(f"block {norm} exceeds maximum size ({cl} > {engine.MAX_BLOCK_BYTES})")
-                data = resp.read(engine.MAX_BLOCK_BYTES + 1)
-                if len(data) > engine.MAX_BLOCK_BYTES:
-                    raise ValueError(f"block {norm} exceeds maximum size (> {engine.MAX_BLOCK_BYTES})")
+                if cl is not None and cl.strip().isdigit() and int(cl.strip()) > engine.MAX_CIPHERTEXT_BYTES:
+                    raise ValueError(f"block {norm} exceeds maximum size ({cl} > {engine.MAX_CIPHERTEXT_BYTES})")
+                data = resp.read(engine.MAX_CIPHERTEXT_BYTES + 1)
+                if len(data) > engine.MAX_CIPHERTEXT_BYTES:
+                    raise ValueError(f"block {norm} exceeds maximum size (> {engine.MAX_CIPHERTEXT_BYTES})")
         except urllib.error.HTTPError as err:
             if err.code == 404:
                 return None
@@ -149,7 +149,7 @@ class FallbackBlockSource(BlockSource):
                 continue
             if data is None:
                 continue
-            if len(data) > engine.MAX_BLOCK_BYTES:
+            if len(data) > engine.MAX_CIPHERTEXT_BYTES:
                 last_err = ValueError(f"block {norm} exceeds maximum size")
                 continue
             if hashlib.sha1(data).hexdigest().upper() != norm:

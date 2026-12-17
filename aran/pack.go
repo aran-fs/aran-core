@@ -348,6 +348,12 @@ func ResolveBatchKey(opts EncryptOptions) (key []byte, generated bool, err error
 		method = "AES"
 	}
 	if len(opts.Key) > 0 {
+		wrapping := len(opts.WrapPassword) > 0 || len(opts.WrapKEMPublicKey) > 0
+		if method == "RSA" && (wrapping || opts.EmbedPlainKey) {
+			if err := validateRSAWrapOrEmbedKey(opts.Key, wrapping); err != nil {
+				return nil, false, err
+			}
+		}
 		cp := make([]byte, len(opts.Key))
 		copy(cp, opts.Key)
 		return cp, false, nil
@@ -369,8 +375,15 @@ func ResolveBatchKey(opts EncryptOptions) (key []byte, generated bool, err error
 
 // BuildBatchKeyWrap computes the optional manifest Key or KeyWrap once for a resolved batch key.
 func BuildBatchKeyWrap(key []byte, opts EncryptOptions) (embedKey string, kw *KeyWrap, err error) {
-	if _, _, err := normalizeEncryptOptionsMeta(opts); err != nil {
+	method, _, err := normalizeEncryptOptionsMeta(opts)
+	if err != nil {
 		return "", nil, err
+	}
+	wrapping := len(opts.WrapPassword) > 0 || len(opts.WrapKEMPublicKey) > 0
+	if method == "RSA" && (wrapping || opts.EmbedPlainKey) {
+		if err := validateRSAWrapOrEmbedKey(key, wrapping); err != nil {
+			return "", nil, err
+		}
 	}
 	if len(opts.WrapKEMPublicKey) > 0 {
 		kw, err := WrapKeyMLKEM(key, opts.WrapKEMPublicKey, opts.WrapKEM)
@@ -419,6 +432,9 @@ func normalizeEncryptOptionsMeta(opts EncryptOptions) (method string, blockSize 
 	}
 	if blockSize > MaxBlockBytes {
 		return "", 0, fmt.Errorf("block_size %d exceeds maximum %d", blockSize, MaxBlockBytes)
+	}
+	if err := ValidateMethodBlockSize(method, blockSize); err != nil {
+		return "", 0, err
 	}
 	return method, blockSize, nil
 }

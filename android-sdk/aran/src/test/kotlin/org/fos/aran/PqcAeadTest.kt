@@ -3,6 +3,7 @@ package org.fos.aran
 import java.io.File
 import java.util.Base64
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
@@ -156,6 +157,52 @@ class PqcAeadTest {
                 entry["key"]!!.jsonPrimitive.content.toByteArray(Charsets.UTF_8),
                 kw.unwrapMlKem(seed)
             )
+        }
+
+        // 3. Deterministic AES-CBC full-block vector
+        fun decodeHex(hex: String) = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val aesObj = root["aes_cbc"]!!.jsonObject
+        val aesCt = AranCipher(AranMethod.AES, aesObj["key"]!!.jsonPrimitive.content.toByteArray(Charsets.UTF_8), true)
+            .encrypt(decodeHex(aesObj["plaintext_hex"]!!.jsonPrimitive.content))
+        assertArrayEquals(decodeHex(aesObj["ciphertext_hex"]!!.jsonPrimitive.content), aesCt)
+        assertEquals(aesObj["sha1"]!!.jsonPrimitive.content, AranCrypto.hash(aesCt))
+
+        // 4. Packed subblock + explicit-size truncation + zero sentinel vectors
+        val packed = root["packed_subblock"]!!.jsonObject
+        val packedKey = packed["key"]!!.jsonPrimitive.content.toByteArray(Charsets.UTF_8)
+        val packedBs = packed["block_size"]!!.jsonPrimitive.content.toInt()
+        val packedMethod = packed["method"]!!.jsonPrimitive.content
+        val packedBlocks = HashMap<String, ByteArray>()
+        for (blkEl in packed["blocks"]!!.jsonArray) {
+            val blk = blkEl.jsonObject
+            val ct = AranCipher(AranMethod.AES_GCM_DET, packedKey, true)
+                .encrypt(decodeHex(blk["plaintext_hex"]!!.jsonPrimitive.content))
+            assertEquals(blk["sha1"]!!.jsonPrimitive.content, AranCrypto.hash(ct))
+            packedBlocks[blk["sha1"]!!.jsonPrimitive.content] = ct
+        }
+        val mapSource = BlockSource { hash, _ -> packedBlocks[hash] ?: error("missing $hash") }
+        val allMethods = AranReadOptions(AranMethod.entries.toSet())
+        for (name in listOf("single_slice", "split_tail", "truncated_explicit_size", "truncated_packed", "zero_size_sentinel")) {
+            val node = packed[name]!!.jsonObject
+            val blJson = node["block_list"]!!.jsonArray.joinToString(",") { it.toString() }
+            val sz = node["size"]!!.jsonPrimitive.content.toLong()
+            val manifest = AranManifest.parse(
+                """{"block_list":[$blJson],"block_size":$packedBs,"method":"$packedMethod","size":$sz}""",
+                allMethods
+            )
+            val expected = decodeHex(node["expected_hex"]!!.jsonPrimitive.content)
+            val actual = AranReader(manifest, mapSource, AranCredentials(packedKey), allMethods).readRange(0, expected.size)
+            assertArrayEquals(name, expected, actual)
+        }
+
+        // 5. Shared invalid_manifests must all be rejected
+        for (item in root["invalid_manifests"]!!.jsonArray) {
+            val obj = item.jsonObject
+            val name = obj["name"]!!.jsonPrimitive.content
+            val manifestJson = obj["manifest"]!!.toString()
+            assertThrows(name, AranFormatException::class.java) {
+                AranManifest.parse(manifestJson, allMethods)
+            }
         }
     }
 

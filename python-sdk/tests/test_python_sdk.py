@@ -273,6 +273,11 @@ class TestPythonSDK(unittest.TestCase):
         with open(fixture_path, "r", encoding="utf-8") as fh:
             vectors = json.load(fh)
 
+        aes_v = vectors["aes_cbc"]
+        aes_ct = encrypt_block(bytes.fromhex(aes_v["plaintext_hex"]), "AES", aes_v["key"].encode("utf-8"), aes_v["block_size"])
+        self.assertEqual(aes_ct.hex(), aes_v["ciphertext_hex"])
+        self.assertEqual(hashlib.sha1(aes_ct).hexdigest().upper(), aes_v["sha1"])
+
         det = vectors["aes_gcm_det"]
         ct = encrypt_block(bytes.fromhex(det["plaintext_hex"]), "AES-GCM-DET", det["key"].encode("utf-8"), det["block_size"])
         self.assertEqual(ct.hex(), det["ciphertext_hex"])
@@ -454,7 +459,7 @@ class TestSourcesAndSave(unittest.TestCase):
                     conn.recv(4096)
                     resp = (
                         f"HTTP/1.1 200 OK\r\n"
-                        f"Content-Length:  {engine.MAX_BLOCK_BYTES + 1} \r\n"
+                        f"Content-Length:  {engine.MAX_CIPHERTEXT_BYTES + 1} \r\n"
                         f"Connection: close\r\n\r\n"
                     ).encode("ascii")
                     conn.sendall(resp)
@@ -523,7 +528,8 @@ class TestSourcesAndSave(unittest.TestCase):
             os.path.join(os.path.dirname(__file__), "..", "..", "docs", "canonical-vectors.json")
         )
         with open(vec_path, encoding="utf-8") as fh:
-            vp = json.load(fh)["packed_subblock"]
+            vec_doc = json.load(fh)
+        vp = vec_doc["packed_subblock"]
 
         with tempfile.TemporaryDirectory() as tmp:
             store = LocalBlockStore(tmp)
@@ -535,6 +541,9 @@ class TestSourcesAndSave(unittest.TestCase):
             for name, node, check_range in [
                 ("single_slice", vp["single_slice"], False),
                 ("split_tail", vp["split_tail"], True),
+                ("truncated_explicit_size", vp["truncated_explicit_size"], False),
+                ("truncated_packed", vp["truncated_packed"], False),
+                ("zero_size_sentinel", vp["zero_size_sentinel"], False),
             ]:
                 mpath = os.path.join(tmp, f"{name}.Aran")
                 with open(mpath, "w", encoding="utf-8") as fh:
@@ -554,6 +563,13 @@ class TestSourcesAndSave(unittest.TestCase):
                     got_r = rf.read_range(node["range_start"], node["range_end"] + 1)
                     self.assertEqual(got_r.hex(), node["range_expected_hex"], f"{name} range")
 
+            for bad_case in vec_doc["invalid_manifests"]:
+                bad_path = os.path.join(tmp, f"bad_vec_{bad_case['name']}.Aran")
+                with open(bad_path, "w", encoding="utf-8") as fh:
+                    json.dump(bad_case["manifest"], fh)
+                with self.assertRaises(ValueError, msg=bad_case["name"]):
+                    AranFileDefine(key=b"k", block_source=store).load_file(bad_path)
+
             h1 = vp["blocks"][0]["sha1"]
             h2 = vp["blocks"][1]["sha1"]
             for idx, bad in enumerate([
@@ -569,5 +585,271 @@ class TestSourcesAndSave(unittest.TestCase):
                     json.dump(bad, fh)
                 with self.assertRaises(ValueError):
                     AranFileDefine(key=b"k", block_source=store).load_file(bad_path)
+
+    def test_packed_file_edits_cow_and_rechunk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def put_none(data: bytes) -> str:
+                h = hashlib.sha1(data).hexdigest().upper()
+                with open(os.path.join(tmp, h), "wb") as bf:
+                    bf.write(data)
+                return h
+
+            def make_manifest(name: str, entries: list[str], size: int, method: str = "NONE",
+                              block_size: int = 16) -> str:
+                path = os.path.join(tmp, name)
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {"block_list": entries, "block_size": block_size, "method": method, "size": size},
+                        fh,
+                    )
+                return path
+
+            a_bytes = b"0123456789abcdef"
+            b_bytes = b"ghijklmnopqrstuv"
+            c_bytes = b"ABCDEFGHIJKLMNOP"
+            ha = put_none(a_bytes)
+            hb = put_none(b_bytes)
+            hc = put_none(c_bytes)
+
+            # Sibling file sharing physical blocks a and b must stay untouched after all CoW edits.
+            sibling_path = make_manifest("sibling.Aran", [f"{hb},12@4", f"{ha},10"], 22)
+            sibling_expected = b"klmnopqrstuv0123456789"
+
+            edit_cases = [
+                # (label, entries, size, edits[(pos, bytes)], expected)
+                ("second_segment", [f"{ha},6@10", f"{hb},4"], 10, [(7, b"X")], b"abcdefgXij"),
+                ("first_segment", [f"{ha},6@10", f"{hb},4"], 10, [(1, b"Y")], b"aYcdefghij"),
+                ("cross_segment", [f"{ha},6@10", f"{hb},4"], 10, [(4, b"WXYZ")], b"abcdWXYZij"),
+                ("append_multi_block", [f"{ha},6@10", f"{hb},4"], 10, [(10, b"0123456789ABCDEF")],
+                 b"abcdefghij0123456789ABCDEF"),
+                ("single_packed_overwrite", [f"{ha},6@10"], 6, [(2, b"Z")], b"abZdef"),
+                ("single_packed_append", [f"{ha},6@10"], 6, [(6, b"12345678901234")], b"abcdef12345678901234"),
+                ("single_packed_cross_eof", [f"{ha},6@10"], 6, [(4, b"WXYZ0123456789ABCD")],
+                 b"abcdWXYZ0123456789ABCD"),
+                ("prefix_full_plus_packed_cross", [f"{hc},16", f"{ha},6@10", f"{hb},4"], 26,
+                 [(14, b"++++")], b"ABCDEFGHIJKLMN++++cdefghij"),
+                ("prefix_full_plus_packed_tail", [f"{hc},16", f"{ha},6@10", f"{hb},4"], 26,
+                 [(23, b"!")], b"ABCDEFGHIJKLMNOPabcdefg!ij"),
+            ]
+            for label, entries, size, edits, expected in edit_cases:
+                src = make_manifest(f"src_{label}.Aran", entries, size)
+                dst = os.path.join(tmp, f"dst_{label}.Aran")
+                f = AranFileDefine(storage_path=tmp)
+                f.load_file(src)
+                for pos, payload in edits:
+                    f.seek(pos)
+                    f.write(payload)
+                # Read before save should also match
+                f.seek(0)
+                self.assertEqual(f.read(), expected, f"{label} in-memory")
+                f.save_file(dst)
+
+                reloaded = AranFileDefine(storage_path=tmp)
+                reloaded.load_file(dst)
+                self.assertEqual(reloaded.size, len(expected), f"{label} size")
+                self.assertEqual(reloaded.read(), expected, f"{label} reloaded")
+
+            # Encrypted AES-GCM-DET packed CoW check
+            key = b"packed-cow-secret"
+            ct_a = encrypt_block(a_bytes, "AES-GCM-DET", key, 16)
+            ct_b = encrypt_block(b_bytes, "AES-GCM-DET", key, 16)
+            eha = hashlib.sha1(ct_a).hexdigest().upper()
+            ehb = hashlib.sha1(ct_b).hexdigest().upper()
+            engine.save_block(ct_a, eha, storage_path=tmp)
+            engine.save_block(ct_b, ehb, storage_path=tmp)
+            enc_src = make_manifest("enc_packed.Aran", [f"{eha},6@10", f"{ehb},4"], 10, method="AES-GCM-DET")
+            enc_dst = os.path.join(tmp, "enc_packed_out.Aran")
+            ef = AranFileDefine(key=key, storage_path=tmp)
+            ef.load_file(enc_src)
+            ef.seek(1)
+            ef.write(b"123456")
+            ef.save_file(enc_dst)
+            ef2 = AranFileDefine(key=key, storage_path=tmp)
+            ef2.load_file(enc_dst)
+            self.assertEqual(ef2.read(), b"a123456hij")
+            # Original physical blocks remain unmodified
+            self.assertEqual(engine.get_block(eha, storage_path=tmp), ct_a)
+            self.assertEqual(engine.get_block(ehb, storage_path=tmp), ct_b)
+
+            # Verify sibling file still reads exact original bytes
+            sib = AranFileDefine(storage_path=tmp)
+            sib.load_file(sibling_path)
+            self.assertEqual(sib.read(), sibling_expected)
+
+    def test_explicit_size_truncation_preserved_on_save_and_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def put_none(data: bytes) -> str:
+                h = hashlib.sha1(data).hexdigest().upper()
+                with open(os.path.join(tmp, h), "wb") as bf:
+                    bf.write(data)
+                return h
+
+            ha = put_none(b"0123456789abcdef")
+            hb = put_none(b"ghijklmnopqrstuv")
+
+            # Unmodified re-save cases (both with and without prior read)
+            save_cases = [
+                ("single_block", [f"{ha},16"], 4, b"0123"),
+                ("multi_block_first", [f"{ha},16", f"{hb},16"], 4, b"0123"),
+                ("multi_block_second", [f"{ha},16", f"{hb},16"], 20, b"0123456789abcdefghij"),
+                ("packed_first", [f"{ha},6@10", f"{hb},4"], 4, b"abcd"),
+                ("packed_second", [f"{ha},6@10", f"{hb},4"], 8, b"abcdefgh"),
+                ("zero_single", [f"{ha},16"], 0, b""),
+                ("zero_packed", [f"{ha},6@10", f"{hb},4"], 0, b""),
+            ]
+            for read_first in (False, True):
+                for label, entries, size, expected in save_cases:
+                    tag = f"{label}_{'read' if read_first else 'noread'}"
+                    src = os.path.join(tmp, f"trunc_src_{tag}.Aran")
+                    dst = os.path.join(tmp, f"trunc_dst_{tag}.Aran")
+                    with open(src, "w", encoding="utf-8") as fh:
+                        json.dump({"block_list": entries, "block_size": 16, "method": "NONE", "size": size}, fh)
+                    f = AranFileDefine(storage_path=tmp)
+                    f.load_file(src)
+                    if read_first:
+                        self.assertEqual(f.read(), expected, f"{tag} before save")
+                    f.save_file(dst)
+
+                    with open(dst, "r", encoding="utf-8") as fh:
+                        saved_meta = json.load(fh)
+                    self.assertEqual(saved_meta["size"], len(expected), f"{tag} json size")
+                    if len(expected) == 0:
+                        self.assertEqual(len(saved_meta["block_list"]), 1, f"{tag} single sentinel")
+                        self.assertTrue(saved_meta["block_list"][0].endswith(",0"), f"{tag} sentinel ,0")
+
+                    reloaded = AranFileDefine(storage_path=tmp)
+                    reloaded.load_file(dst)
+                    self.assertEqual(reloaded.size, len(expected), f"{tag} reloaded size")
+                    self.assertEqual(reloaded.read(), expected, f"{tag} reloaded bytes")
+
+            # Overwrite and append on truncated files must respect logical EOF
+            edit_trunc_cases = [
+                ("overwrite_in_trunc", [f"{ha},16"], 4, 1, b"X", b"0X23"),
+                ("append_at_trunc_eof", [f"{ha},16"], 4, 4, b"XY", b"0123XY"),
+                ("overwrite_cross_trunc_eof", [f"{ha},16", f"{hb},16"], 4, 2, b"WXYZ", b"01WXYZ"),
+                ("write_on_zero_trunc", [f"{ha},16"], 0, 0, b"AB", b"AB"),
+            ]
+            for label, entries, size, pos, payload, expected in edit_trunc_cases:
+                src = os.path.join(tmp, f"etrunc_src_{label}.Aran")
+                dst = os.path.join(tmp, f"etrunc_dst_{label}.Aran")
+                with open(src, "w", encoding="utf-8") as fh:
+                    json.dump({"block_list": entries, "block_size": 16, "method": "NONE", "size": size}, fh)
+                f = AranFileDefine(storage_path=tmp)
+                f.load_file(src)
+                f.seek(pos)
+                f.write(payload)
+                f.save_file(dst)
+                reloaded = AranFileDefine(storage_path=tmp)
+                reloaded.load_file(dst)
+                self.assertEqual(reloaded.size, len(expected), f"{label} size")
+                self.assertEqual(reloaded.read(), expected, f"{label} bytes")
+
+    def test_max_block_size_aead_roundtrip_and_rsa_limit(self):
+        import http.server
+        import threading
+        from aran_core import FallbackBlockSource, HttpBlockSource, LocalBlockStore
+
+        max_bs = engine.MAX_BLOCK_BYTES
+        key = b"max-64mib-aead-key"
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LocalBlockStore(tmp)
+            # 1. Both AES-GCM and AES-GCM-DET at 64 MiB plaintext block_size (64 MiB + 28 ciphertext)
+            for method in ("AES-GCM", "AES-GCM-DET"):
+                mpath = os.path.join(tmp, f"max_{method}.Aran")
+                wf = AranFileDefine(method=method, block_size=max_bs, key=key, storage_path=tmp)
+                wf.write(b"Z")
+                wf.save_file(mpath)
+
+                # Local pool read
+                rf = AranFileDefine(key=key, storage_path=tmp)
+                rf.load_file(mpath)
+                self.assertEqual(rf.read(), b"Z", f"{method} local 64 MiB read")
+
+                # Verify AES-GCM-DET over HTTP + FallbackBlockSource as well
+                if method == "AES-GCM-DET":
+                    class Handler(http.server.BaseHTTPRequestHandler):
+                        def do_GET(self):
+                            h = self.path.rsplit("/", 1)[-1]
+                            data = store.fetch(h)
+                            if data is None:
+                                self.send_response(404)
+                                self.end_headers()
+                                return
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(data)))
+                            self.end_headers()
+                            self.wfile.write(data)
+
+                        def log_message(self, format, *args):
+                            pass
+
+                    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                    th = threading.Thread(target=srv.serve_forever, daemon=True)
+                    th.start()
+                    try:
+                        http_src = HttpBlockSource(f"http://127.0.0.1:{srv.server_address[1]}/meta/")
+                        fb = FallbackBlockSource([http_src])
+                        rf_http = AranFileDefine(key=key, block_source=fb)
+                        rf_http.load_file(mpath)
+                        self.assertEqual(rf_http.read(), b"Z")
+                    finally:
+                        srv.shutdown()
+                        srv.server_close()
+
+            # 2. Unsupported RSA 64 MiB block_size must fail immediately before encrypting
+            with self.assertRaises(ValueError):
+                encrypt_block(b"x", "RSA", engine.DEFAULT_KEY, max_bs)
+
+    def test_rsa_key_wrap_password_and_mlkem_roundtrip(self):
+        if engine._rsa is None:
+            self.skipTest("rsa package not installed")
+        pub_obj, priv_obj = engine._rsa.newkeys(1024)
+        pub_pem = pub_obj.save_pkcs1("PEM")
+        priv_pem = priv_obj.save_pkcs1("PEM")
+        ek, dk = generate_mlkem_keypair("ml-kem-768")
+        payload = b"python-rsa-key-wrap-payload-0123456789"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Public-key-only wrap requests must be rejected before saving.
+            pub_file = AranFileDefine(method="RSA", block_size=16, key=pub_pem, storage_path=tmp)
+            pub_file.write(payload)
+            with self.assertRaises(ValueError):
+                pub_file.save_file(os.path.join(tmp, "bad_pw.Aran"), password="pw")
+            with self.assertRaises(ValueError):
+                pub_file.save_file(os.path.join(tmp, "bad_kem.Aran"), kem_public_key=ek)
+            self.assertEqual(os.listdir(tmp), [])
+
+            # 2. Public-key encrypt + external private-key decrypt (without wrapping) still works.
+            pub_manifest = os.path.join(tmp, "pub_only.Aran")
+            pub_file.save_file(pub_manifest)
+            rf_pub = AranFileDefine(storage_path=tmp)
+            rf_pub.load_file(pub_manifest, key=priv_pem)
+            self.assertEqual(rf_pub.read(), payload)
+
+            # 3. Private-key password wrap roundtrip (derives pubkey to encrypt, wraps privkey).
+            pw_manifest = os.path.join(tmp, "rsa_pw.Aran")
+            wf_pw = AranFileDefine(method="RSA", block_size=16, key=priv_pem, storage_path=tmp)
+            wf_pw.write(payload)
+            wf_pw.save_file(pw_manifest, password="rsa-password")
+            with open(pw_manifest, "r", encoding="utf-8") as fh:
+                raw_pw = fh.read()
+            self.assertNotIn("BEGIN RSA PRIVATE KEY", raw_pw)
+            rf_pw = AranFileDefine(storage_path=tmp)
+            rf_pw.load_file(pw_manifest, password="rsa-password")
+            self.assertEqual(rf_pw.read(), payload)
+
+            # 4. Private-key ML-KEM wrap roundtrip.
+            kem_manifest = os.path.join(tmp, "rsa_kem.Aran")
+            wf_kem = AranFileDefine(method="RSA", block_size=16, key=priv_pem, storage_path=tmp)
+            wf_kem.write(payload)
+            wf_kem.save_file(kem_manifest, kem_public_key=ek, kem="ml-kem-768")
+            with open(kem_manifest, "r", encoding="utf-8") as fh:
+                raw_kem = fh.read()
+            self.assertNotIn("BEGIN RSA PRIVATE KEY", raw_kem)
+            rf_kem = AranFileDefine(storage_path=tmp)
+            rf_kem.load_file(kem_manifest, kem_private_key=dk)
+            self.assertEqual(rf_kem.read(), payload)
+
+
 
 

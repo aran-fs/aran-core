@@ -100,7 +100,7 @@ impl DiskCache {
     pub async fn get(&self, block: &str) -> Option<Vec<u8>> {
         let path = self.dir.join(block);
         let metadata = tokio::fs::metadata(&path).await.ok()?;
-        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+        if !metadata.is_file() || metadata.len() > super::manifest::MAX_CIPHERTEXT_BYTES as u64 {
             return None;
         }
         let bytes = tokio::fs::read(&path).await.ok()?;
@@ -451,5 +451,20 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, vec![format!("{:040}", 2), "keep-me.txt".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cache_get_accepts_64mib_aead_block_and_rejects_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::new(dir.path().to_path_buf(), 256 * 1024 * 1024);
+        let aead_max = vec![0x5Au8; crate::manifest::MAX_CIPHERTEXT_BYTES];
+        let h_ok = hash(&aead_max);
+        std::fs::write(dir.path().join(&h_ok), &aead_max).unwrap();
+        assert_eq!(cache.get(&h_ok).await.unwrap().len(), crate::manifest::MAX_CIPHERTEXT_BYTES);
+
+        let over = vec![0x5Bu8; crate::manifest::MAX_CIPHERTEXT_BYTES + 1];
+        let h_over = hash(&over);
+        std::fs::write(dir.path().join(&h_over), &over).unwrap();
+        assert!(cache.get(&h_over).await.is_none());
     }
 }

@@ -6,6 +6,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
+import org.fos.aran.AranLimits
+
 internal fun checkInterrupted() {
     if (Thread.currentThread().isInterrupted) throw InterruptedIOException("P2P operation interrupted")
 }
@@ -22,7 +24,7 @@ internal class FetchBudget {
         try {
             lock.lockInterruptibly()
             try {
-                while (!closed && (count == 4 || size > 64 * 1024 * 1024 - bytes)) {
+                while (!closed && (count == 4 || size > AranLimits.MAX_CIPHERTEXT_BYTES - bytes)) {
                     val remaining = deadline - System.nanoTime()
                     if (remaining <= 0) throw IOException("P2P capacity deadline exceeded")
                     available.await(remaining, TimeUnit.NANOSECONDS)

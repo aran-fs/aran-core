@@ -201,7 +201,9 @@ class P2pBlockSource(private val options: AranP2pOptions) : BlockSource, Closeab
     override fun fetch(hash: String, expectedSize: Int): ByteArray {
         checkInterrupted()
         val normalized = normalizedHash(hash)
-        require(expectedSize in 1..64 * 1024 * 1024) { "Expected ciphertext size must be 1..64 MiB" }
+        require(expectedSize in 1..AranLimits.MAX_CIPHERTEXT_BYTES) {
+            "Expected ciphertext size must be 1..${AranLimits.MAX_CIPHERTEXT_BYTES}"
+        }
         val begin = System.nanoTime()
         val deadline = begin + TimeUnit.MILLISECONDS.toNanos(options.timeoutMillis.toLong())
         if (state != State.RUNNING) throw IOException("P2P source is not running")

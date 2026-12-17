@@ -5,6 +5,9 @@ use serde_json::Value;
 
 pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+pub const AES_GCM_OVERHEAD: usize = 28;
+pub const SM4_PKCS7_OVERHEAD: usize = 16;
+pub const MAX_CIPHERTEXT_BYTES: usize = MAX_BLOCK_BYTES + AES_GCM_OVERHEAD;
 pub const MAX_ENTRIES: usize = 200_000;
 pub const MAX_KEY_BYTES: usize = 4096;
 pub const DEFAULT_BLOCK_SIZE: usize = 4_194_304;
@@ -66,6 +69,116 @@ pub struct Entry {
     pub data_size: usize,
     /// 0-based byte offset inside the decrypted block frame.
     pub offset: usize,
+}
+
+/// Precomputed O(1)/O(log N) layout index for a [`Manifest`]'s entries.
+///
+/// Constructed from an immutable snapshot of a [`Manifest`] (such as inside
+/// [`crate::Session`]) so callers that mutate public `Manifest::entries`
+/// directly can never observe stale cached offsets.
+#[derive(Debug, Clone)]
+pub struct Layout {
+    block_size: usize,
+    size: u64,
+    len: usize,
+    uniform: bool,
+    last_data_size: usize,
+    /// Prefix sums (`len + 1` elements) for non-uniform/packed manifests; empty when uniform.
+    starts: Vec<u64>,
+}
+
+impl Layout {
+    pub fn from_manifest(manifest: &Manifest) -> Self {
+        let len = manifest.entries.len();
+        let block_size = manifest.block_size.max(1);
+        let uniform = manifest
+            .entries
+            .iter()
+            .take(len.saturating_sub(1))
+            .all(|e| e.data_size == block_size);
+        let last_data_size = manifest.entries.last().map_or(0, |e| e.data_size);
+        let starts = if uniform {
+            Vec::new()
+        } else {
+            let mut s = Vec::with_capacity(len + 1);
+            let mut acc = 0u64;
+            s.push(0);
+            for e in &manifest.entries {
+                acc = acc.saturating_add(e.data_size as u64);
+                s.push(acc);
+            }
+            s
+        };
+        Self {
+            block_size,
+            size: manifest.size,
+            len,
+            uniform,
+            last_data_size,
+            starts,
+        }
+    }
+
+    pub fn is_uniform(&self) -> bool {
+        self.uniform
+    }
+
+    /// Plaintext byte start position covered by entry `index` in O(1).
+    pub fn block_start(&self, index: usize) -> u64 {
+        if index == 0 || self.len == 0 {
+            return 0;
+        }
+        if self.uniform {
+            if index < self.len {
+                (index as u64).saturating_mul(self.block_size as u64)
+            } else {
+                ((self.len - 1) as u64)
+                    .saturating_mul(self.block_size as u64)
+                    .saturating_add(self.last_data_size as u64)
+            }
+        } else {
+            self.starts[index.min(self.len)]
+        }
+    }
+
+    /// Plaintext bytes that block `index` contributes, after the `size` cut, in O(1).
+    pub fn block_len(&self, index: usize) -> usize {
+        if index >= self.len {
+            return 0;
+        }
+        let start = self.block_start(index);
+        let data_size = if self.uniform {
+            if index + 1 == self.len {
+                self.last_data_size
+            } else {
+                self.block_size
+            }
+        } else {
+            (self.starts[index + 1] - self.starts[index]) as usize
+        };
+        let end = (start + data_size as u64).min(self.size);
+        end.saturating_sub(start) as usize
+    }
+
+    /// Index of the block holding plaintext `offset` (< size): O(1) uniform, O(log N) packed.
+    pub fn block_of(&self, offset: u64) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        if self.uniform {
+            return ((offset / self.block_size as u64) as usize).min(self.len - 1);
+        }
+        self.starts[..self.len]
+            .partition_point(|&s| s <= offset)
+            .saturating_sub(1)
+    }
+}
+
+impl Manifest {
+    /// Builds a precomputed [`Layout`] for fast O(1)/O(log N) indexing.
+    pub fn layout(&self) -> Layout {
+        Layout::from_manifest(self)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +518,30 @@ mod tests {
         assert_eq!(manifest.block_len(1), 5);
         assert_eq!(manifest.block_key().unwrap(), DEFAULT_KEY.to_vec());
         assert_eq!(manifest.block_of(16), 1);
+        let layout = manifest.layout();
+        assert!(layout.is_uniform());
+        assert_eq!(layout.block_start(0), 0);
+        assert_eq!(layout.block_start(1), 16);
+        assert_eq!(layout.block_len(0), 16);
+        assert_eq!(layout.block_len(1), 5);
+        assert_eq!(layout.block_of(16), 1);
+    }
+
+    #[test]
+    fn mutated_public_entries_do_not_desync_manifest_methods() {
+        let json = format!(r#"{{"block_list":["{H1},16","{H2},16"],"block_size":16,"size":32}}"#);
+        let mut m = Manifest::parse(json.as_bytes()).unwrap();
+        assert_eq!(m.block_start(1), 16);
+        m.entries[0].data_size = 10;
+        m.entries[0].offset = 6;
+        m.size = 26;
+        assert_eq!(m.block_start(1), 10);
+        assert_eq!(m.block_of(10), 1);
+        let layout = m.layout();
+        assert!(!layout.is_uniform());
+        assert_eq!(layout.block_start(1), 10);
+        assert_eq!(layout.block_of(10), 1);
+        assert_eq!(layout.block_len(1), 16);
     }
 
     #[test]

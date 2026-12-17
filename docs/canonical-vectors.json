@@ -1,4 +1,11 @@
 {
+  "aes_cbc": {
+    "key": "my-block-key",
+    "block_size": 32,
+    "plaintext_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "ciphertext_hex": "50939ab349d4aef71b0575298f3613bc879ff1f053855364eb661ffc5ced12ad",
+    "sha1": "EBE2B125CD2B253F95676437AC9E532E25C0FE27"
+  },
   "aes_gcm_det": {
     "key": "my-block-key",
     "block_size": 32,
@@ -81,6 +88,141 @@
       "range_start": 10,
       "range_end": 15,
       "range_expected_hex": "1e1f20212223"
+    },
+    "truncated_explicit_size": {
+      "block_list": [
+        "142905AC238FFD7141ABEFB36138997BE6A44874,32"
+      ],
+      "size": 4,
+      "expected_hex": "00010203"
+    },
+    "truncated_packed": {
+      "block_list": [
+        "142905AC238FFD7141ABEFB36138997BE6A44874,12@20",
+        "37054E03D66941FCA53AAF7C73FE192723ABF216,8"
+      ],
+      "size": 14,
+      "expected_hex": "1415161718191a1b1c1d1e1f2021"
+    },
+    "zero_size_sentinel": {
+      "block_list": [
+        "142905AC238FFD7141ABEFB36138997BE6A44874,0"
+      ],
+      "size": 0,
+      "expected_hex": ""
     }
-  }
+  },
+  "invalid_manifests": [
+    {
+      "name": "extra_comma_column",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,4,8"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": 4
+      }
+    },
+    {
+      "name": "whitespace_in_size",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874, 4"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": 4
+      }
+    },
+    {
+      "name": "whitespace_in_offset",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,4@ 0"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": 4
+      }
+    },
+    {
+      "name": "empty_offset",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,4@"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": 4
+      }
+    },
+    {
+      "name": "plus_sign_offset",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,4@+1"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": 4
+      }
+    },
+    {
+      "name": "double_at_offset",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,4@1@2"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": 4
+      }
+    },
+    {
+      "name": "size_exceeds_sum",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,16"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": 17
+      }
+    },
+    {
+      "name": "negative_size",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,16"],
+        "block_size": 32,
+        "method": "NONE",
+        "size": -1
+      }
+    },
+    {
+      "name": "unoffset_interior_short",
+      "manifest": {
+        "block_list": [
+          "142905AC238FFD7141ABEFB36138997BE6A44874,10",
+          "37054E03D66941FCA53AAF7C73FE192723ABF216,5"
+        ],
+        "block_size": 32,
+        "method": "AES",
+        "size": 15
+      }
+    },
+    {
+      "name": "zero_data_nonzero_offset",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,0@1"],
+        "block_size": 32,
+        "method": "AES-GCM",
+        "size": 0
+      }
+    },
+    {
+      "name": "extent_overflow",
+      "manifest": {
+        "block_list": ["142905AC238FFD7141ABEFB36138997BE6A44874,10@23"],
+        "block_size": 32,
+        "method": "AES",
+        "size": 10
+      }
+    },
+    {
+      "name": "empty_block_list",
+      "manifest": {
+        "block_list": [],
+        "block_size": 32,
+        "method": "AES",
+        "size": 0
+      }
+    }
+  ]
 }

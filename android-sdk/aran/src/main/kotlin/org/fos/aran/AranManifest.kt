@@ -99,7 +99,7 @@ class AranManifest internal constructor(
                 if (record !is JsonPrimitive || !record.isString) throw AranFormatException("Invalid block record")
                 val parts = record.content.split(',', limit = 2)
                 formatCheck(parts.size == 2, "Invalid block record")
-                val atParts = parts[1].trim().split('@')
+                val atParts = parts[1].split('@')
                 formatCheck(atParts.size <= 2, "Invalid block size@offset")
                 formatCheck(atParts[0].isNotEmpty() && atParts[0].all { it in '0'..'9' }, "Invalid data_size")
                 val dataSize = atParts[0].toIntOrNull() ?: throw AranFormatException("data_size exceeds limit")

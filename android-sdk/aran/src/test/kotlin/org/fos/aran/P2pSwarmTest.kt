@@ -5,8 +5,10 @@ import java.io.IOException
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.URL
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.fos.aran.internal.p2p.Packet
 import org.fos.aran.internal.p2p.Wire
 import org.junit.Assert.*
@@ -100,9 +102,16 @@ class P2pSwarmTest {
         val data = block(60)
         val hash = AranCrypto.hash(data)
         val corrupted = data.copyOf().also { bytes -> for (i in bytes.indices) bytes[i] = (bytes[i] + 1).toByte() }
-        P2pTestPeer { packet, remote -> fragment(packet, remote, data, Wire.ushort(packet.payload, 40)) }.use { good ->
+        // Wait until bad receives its 2nd request (proving BlockFetch accepted bad's 1st corrupt fragment).
+        val badAccepted = CountDownLatch(1)
+        val badReqs = AtomicInteger(0)
+        P2pTestPeer { packet, remote ->
+            badAccepted.await(2, TimeUnit.SECONDS)
+            fragment(packet, remote, data, Wire.ushort(packet.payload, 40))
+        }.use { good ->
             P2pTestPeer { packet, remote ->
                 val index = Wire.ushort(packet.payload, 40)
+                if (badReqs.incrementAndGet() >= 2) badAccepted.countDown()
                 val payload = Wire.request(hash, index) + byteArrayOf(60, 0) +
                     corrupted.copyOfRange(index * 1400, minOf(data.size, (index + 1) * 1400))
                 send(Packet(4, packet.requestId, payload = payload), remote)
@@ -116,6 +125,141 @@ class P2pSwarmTest {
                     assertEquals(badPings, bad.pings.get())
                     assertEquals(badRequests, bad.requests.size)
                     assertEquals(listOf("127.0.0.1:${good.address.port}"), source.stats.topPeers().map { it.address }.distinct())
+                }
+            }
+        }
+    }
+
+    @Test fun blameAttributionDeterministicGoodFirstBadFirstAndNoContribution() {
+        val data = block(20)
+        val hash = AranCrypto.hash(data)
+        val corrupted = data.copyOf().also { bytes -> for (i in bytes.indices) bytes[i] = (bytes[i].toInt() xor 0x5A).toByte() }
+        fun sendCorrupt(peer: P2pTestPeer, packet: Packet, remote: InetSocketAddress) {
+            val index = Wire.ushort(packet.payload, 40)
+            val payload = Wire.request(hash, index) + byteArrayOf(20, 0) +
+                corrupted.copyOfRange(index * 1400, minOf(data.size, (index + 1) * 1400))
+            peer.send(Packet(4, packet.requestId, payload = payload), remote)
+        }
+
+        // Case 1: Good peer contributes more bytes in Round 1 -> tested FIRST in blame isolation and succeeds.
+        // Corrupt peer must STILL be marked bad via per-fragment digest proof and skipped on the next fetch.
+        run {
+            val badAccepted = CountDownLatch(1)
+            val goodSentBulk = CountDownLatch(1)
+            val badCount = AtomicInteger(0)
+            val goodCount = AtomicInteger(0)
+            P2pTestPeer { packet, remote ->
+                badAccepted.await(2, TimeUnit.SECONDS)
+                fragment(packet, remote, data, Wire.ushort(packet.payload, 40))
+                if (goodCount.incrementAndGet() >= 15) goodSentBulk.countDown()
+            }.use { good ->
+                P2pTestPeer { packet, remote ->
+                    val n = badCount.incrementAndGet()
+                    if (n == 1) {
+                        sendCorrupt(this, packet, remote)
+                    } else {
+                        // Receiving req #2 proves BlockFetch accepted bad's corrupt fragment #1.
+                        badAccepted.countDown()
+                        // Throttle bad so good clearly contributes more bytes in Round 1.
+                        goodSentBulk.await(500, TimeUnit.MILLISECONDS)
+                        sendCorrupt(this, packet, remote)
+                    }
+                }.use { bad ->
+                    P2pBlockSource(AranP2pOptions("test", staticPeers = listOf(good.address, bad.address), timeoutMillis = 20000)).start().use { source ->
+                        assertArrayEquals(data, source.fetch(hash, data.size))
+                        val pingsAfterFirst = bad.pings.get()
+                        val reqsAfterFirst = bad.requests.size
+                        assertArrayEquals(data, source.fetch(hash, data.size))
+                        assertEquals("bad peer must stay excluded during cooldown when good finishes first", pingsAfterFirst, bad.pings.get())
+                        assertEquals(reqsAfterFirst, bad.requests.size)
+                    }
+                }
+            }
+        }
+
+        // Case 2: Bad peer contributes more bytes in Round 1 -> tested FIRST in blame isolation and fails -> marked bad.
+        run {
+            val badSentBulk = CountDownLatch(1)
+            val badCount = AtomicInteger(0)
+            P2pTestPeer { packet, remote ->
+                badSentBulk.await(2, TimeUnit.SECONDS)
+                fragment(packet, remote, data, Wire.ushort(packet.payload, 40))
+            }.use { good ->
+                P2pTestPeer { packet, remote ->
+                    sendCorrupt(this, packet, remote)
+                    if (badCount.incrementAndGet() >= 12) badSentBulk.countDown()
+                }.use { bad ->
+                    P2pBlockSource(AranP2pOptions("test", staticPeers = listOf(bad.address, good.address), timeoutMillis = 20000)).start().use { source ->
+                        assertArrayEquals(data, source.fetch(hash, data.size))
+                        val pingsAfterFirst = bad.pings.get()
+                        val reqsAfterFirst = bad.requests.size
+                        assertArrayEquals(data, source.fetch(hash, data.size))
+                        assertEquals("bad peer must stay excluded during cooldown when bad finishes first", pingsAfterFirst, bad.pings.get())
+                        assertEquals(reqsAfterFirst, bad.requests.size)
+                    }
+                }
+            }
+        }
+
+        // Case 3: Peer receives a request but contributes 0 data -> good finishes Round 1 cleanly -> NO false ban.
+        run {
+            val silentPeerSawRequest = CountDownLatch(1)
+            P2pTestPeer { packet, remote ->
+                silentPeerSawRequest.await(2, TimeUnit.SECONDS)
+                fragment(packet, remote, data, Wire.ushort(packet.payload, 40))
+            }.use { good ->
+                P2pTestPeer { _, _ ->
+                    // Receives have? request but intentionally sends no fragments.
+                    silentPeerSawRequest.countDown()
+                }.use { silentHolder ->
+                    P2pBlockSource(AranP2pOptions("test", staticPeers = listOf(silentHolder.address, good.address), timeoutMillis = 20000)).start().use { source ->
+                        assertArrayEquals(data, source.fetch(hash, data.size))
+                        assertTrue("peer should have received a request", silentHolder.requests.isNotEmpty())
+                        val pingsAfterFirst = silentHolder.pings.get()
+                        assertArrayEquals(data, source.fetch(hash, data.size))
+                        assertTrue("peer that contributed 0 bytes must NOT be falsely banned", silentHolder.pings.get() > pingsAfterFirst)
+                    }
+                }
+            }
+        }
+
+        // Case 4: 3-peer swarm (good1 + good2 + bad) -> only bad is banned; neither good peer is falsely banned.
+        run {
+            val badAccepted = CountDownLatch(1)
+            val goodSentBulk = CountDownLatch(1)
+            val badReqs = AtomicInteger(0)
+            val goodCount = AtomicInteger(0)
+            P2pTestPeer { packet, remote ->
+                badAccepted.await(2, TimeUnit.SECONDS)
+                fragment(packet, remote, data, Wire.ushort(packet.payload, 40))
+                if (goodCount.incrementAndGet() >= 12) goodSentBulk.countDown()
+            }.use { good1 ->
+                P2pTestPeer { packet, remote ->
+                    badAccepted.await(2, TimeUnit.SECONDS)
+                    fragment(packet, remote, data, Wire.ushort(packet.payload, 40))
+                    if (goodCount.incrementAndGet() >= 12) goodSentBulk.countDown()
+                }.use { good2 ->
+                    P2pTestPeer { packet, remote ->
+                        val n = badReqs.incrementAndGet()
+                        if (n == 1) {
+                            sendCorrupt(this, packet, remote)
+                        } else {
+                            badAccepted.countDown()
+                            goodSentBulk.await(500, TimeUnit.MILLISECONDS)
+                            sendCorrupt(this, packet, remote)
+                        }
+                    }.use { bad ->
+                        P2pBlockSource(AranP2pOptions("test", staticPeers = listOf(good1.address, good2.address, bad.address), timeoutMillis = 20000)).start().use { source ->
+                            assertArrayEquals(data, source.fetch(hash, data.size))
+                            val badPings = bad.pings.get()
+                            val good1Pings = good1.pings.get()
+                            val good2Pings = good2.pings.get()
+                            assertArrayEquals(data, source.fetch(hash, data.size))
+                            assertEquals("bad peer must be banned in 3-peer swarm", badPings, bad.pings.get())
+                            assertTrue("good1 must NOT be falsely banned", good1.pings.get() > good1Pings)
+                            assertTrue("good2 must NOT be falsely banned", good2.pings.get() > good2Pings)
+                        }
+                    }
                 }
             }
         }

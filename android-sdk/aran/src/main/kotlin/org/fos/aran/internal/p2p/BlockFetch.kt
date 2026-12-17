@@ -113,6 +113,8 @@ internal class BlockFetch(
     private var blame: ArrayDeque<Peer>? = null
     private var blamed: Peer? = null
     private var sawBadData = false
+    private var failedFragmentDigests: LongArray? = null
+    private var failedContributors: Array<Peer?>? = null
 
     init {
         val seen = HashSet<InetSocketAddress>()
@@ -416,10 +418,35 @@ internal class BlockFetch(
         peer.rto = (peer.srtt + 4 * peer.rttvar).coerceIn(FetchLimits.MIN_RTO, FetchLimits.MAX_RTO)
     }
 
+    private fun fragmentDigest(digest: java.security.MessageDigest, bytes: ByteArray, index: Int): Long {
+        val start = index * Wire.FRAGMENT_BYTES
+        val len = minOf(Wire.FRAGMENT_BYTES, bytes.size - start)
+        digest.reset()
+        digest.update(bytes, start, len)
+        val out = digest.digest()
+        var acc = 0L
+        for (i in 0 until 8) acc = (acc shl 8) or (out[i].toLong() and 0xffL)
+        return acc
+    }
+
     private fun complete(bytes: ByteArray, now: Long): ByteArray? {
         val actual = AranCrypto.hash(bytes)
         checkInterrupted()
         if (actual == spec.hash) {
+            val failedDigests = failedFragmentDigests
+            val failedOwners = failedContributors
+            if (failedDigests != null && failedOwners != null) {
+                val digest = AranCrypto.sha1Digest()
+                for (i in 0 until total) {
+                    val owner = failedOwners[i] ?: continue
+                    if (owner.state == State.BAD) continue
+                    if (fragmentDigest(digest, bytes, i) != failedDigests[i]) {
+                        markBad(owner)
+                    }
+                }
+                failedFragmentDigests = null
+                failedContributors = null
+            }
             for (peer in peers) {
                 val address = peer.address ?: continue
                 if (peer.contributedBytes > 0) {
@@ -438,6 +465,11 @@ internal class BlockFetch(
             val contributors = contributor.filterNotNull().distinct()
             if (contributors.size == 1) markBad(contributors[0])
             else {
+                if (failedFragmentDigests == null) {
+                    val digest = AranCrypto.sha1Digest()
+                    failedFragmentDigests = LongArray(total) { fragmentDigest(digest, bytes, it) }
+                    failedContributors = contributor.copyOf()
+                }
                 val queue = ArrayDeque(contributors.sortedByDescending { it.contributedBytes })
                 blame = queue
                 blamed = nextBlamed(queue)

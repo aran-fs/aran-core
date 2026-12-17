@@ -110,16 +110,14 @@ class CipherTest {
     }
 
     @Test fun ciphertextExpansionFailsBeforeInputOrPublicationWhenLimitExceeded() {
-        for (method in listOf(AranMethod.SM4, AranMethod.RSA)) {
-            val store = LocalBlockStore(temporary.newFolder())
-            val file = temporary.newFile().apply { writeText("previous") }
-            val input = object : java.io.InputStream() { override fun read(): Int = error("Must not read") }
-            assertThrows(AranLimitException::class.java) {
-                AranWriter(store, options = AranEncodingOptions(method, AranLimits.MAX_BLOCK_BYTES)).write(input, file)
-            }
-            assertEquals("previous", file.readText())
-            assertEquals(0, store.directory.listFiles()!!.size)
+        val store = LocalBlockStore(temporary.newFolder())
+        val file = temporary.newFile().apply { writeText("previous") }
+        val input = object : java.io.InputStream() { override fun read(): Int = error("Must not read") }
+        assertThrows(AranLimitException::class.java) {
+            AranWriter(store, options = AranEncodingOptions(AranMethod.RSA, AranLimits.MAX_BLOCK_BYTES)).write(input, file)
         }
+        assertEquals("previous", file.readText())
+        assertEquals(0, store.directory.listFiles()!!.size)
     }
 
     @Test fun methodAlignmentIsEnforcedWhenEncodingOptionsCreated() {
@@ -200,8 +198,14 @@ class CipherTest {
 
     @Test fun exactCiphertextLimitIsAcceptedWhenExpansionFits() {
         val maximum = AranLimits.MAX_BLOCK_BYTES
+        for (method in listOf(AranMethod.AES_GCM, AranMethod.AES_GCM_DET)) {
+            assertEquals(listOf(maximum + 28), AranCipher(method, "max-key".toByteArray(), true).ciphertextSizes(maximum))
+            assertEquals(listOf(maximum + 28), AranCipher(method, "max-key".toByteArray(), false).ciphertextSizes(maximum))
+        }
+        assertEquals(listOf(maximum), AranCipher(AranMethod.AES, byteArrayOf(), true).ciphertextSizes(maximum))
         assertEquals(listOf(maximum), AranCipher(AranMethod.SM4, byteArrayOf(), true).ciphertextSizes(maximum - 1))
-        assertEquals(listOf(maximum), AranCipher(AranMethod.SM4, byteArrayOf(), false).ciphertextSizes(maximum))
+        assertEquals(listOf(maximum + 16), AranCipher(AranMethod.SM4, byteArrayOf(), true).ciphertextSizes(maximum))
+        assertEquals(listOf(maximum + 16, maximum), AranCipher(AranMethod.SM4, byteArrayOf(), false).ciphertextSizes(maximum))
         val rsa = AranCipher(AranMethod.RSA, byteArrayOf(), true)
         val largestFrame = maximum / 64 * 53
         assertEquals(listOf(maximum), rsa.ciphertextSizes(largestFrame))

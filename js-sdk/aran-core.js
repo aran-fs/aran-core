@@ -191,9 +191,7 @@
     if (!HASH_RE.test(hash)) {
       throw new Error('Invalid block hash in manifest: ' + hash);
     }
-    const rest = entry.slice(comma + 1);
-    const nextComma = rest.indexOf(',');
-    const rawSpec = (nextComma === -1 ? rest : rest.slice(0, nextComma)).trim();
+    const rawSpec = entry.slice(comma + 1);
     const atParts = rawSpec.split('@');
     if (atParts.length > 2 || !/^[0-9]+$/.test(atParts[0])) {
       throw new Error('Invalid block data_size in manifest: ' + rawSpec);

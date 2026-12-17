@@ -6,6 +6,7 @@ import java.net.InetSocketAddress
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.fos.aran.AranCrypto
+import org.fos.aran.AranLimits
 import org.fos.aran.P2pBlockStore
 import org.fos.aran.P2pSeeding
 import org.fos.aran.P2pStats
@@ -13,7 +14,7 @@ import org.fos.aran.P2pStats
 internal const val SEED_QUEUE = 4096
 private const val RECENT_BLOCKS = 4
 private const val RECENT_BYTES = 32L * 1024 * 1024
-private const val MAX_BLOCK = 64 * 1024 * 1024
+private const val MAX_BLOCK = AranLimits.MAX_CIPHERTEXT_BYTES
 
 /**
  * Serves blocks from a [P2pBlockStore] (shared spec D). Authorization runs on the receive thread

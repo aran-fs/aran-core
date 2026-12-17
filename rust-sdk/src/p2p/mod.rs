@@ -38,7 +38,7 @@ pub use stats::global as stats;
 const MAX_PROBES: usize = 64;
 const PROBE_TTL: Duration = Duration::from_secs(3);
 const MAX_FETCHES: usize = 4;
-const MAX_REASSEMBLY_BYTES: u32 = 64 * 1024 * 1024;
+const MAX_REASSEMBLY_BYTES: u32 = crate::manifest::MAX_CIPHERTEXT_BYTES as u32;
 const MAX_FETCH: Duration = Duration::from_secs(60);
 const REFRESH: Duration = Duration::from_secs(30);
 const HEARTBEAT: Duration = Duration::from_secs(60);
@@ -822,7 +822,9 @@ impl BlockSource for P2p {
                 return Err(absent("P2P is disabled on this device".into()));
             }
             if !(1..=MAX_REASSEMBLY_BYTES as usize).contains(&size) {
-                return Err(absent("Expected ciphertext size must be 1..64 MiB".into()));
+                return Err(absent(format!(
+                    "Expected ciphertext size must be 1..={MAX_REASSEMBLY_BYTES}"
+                )));
             }
             if self
                 .inner

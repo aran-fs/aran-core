@@ -118,6 +118,15 @@ fn shared_canonical_vectors_fixture_matches_rust() {
     .expect("read docs/canonical-vectors.json");
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
 
+    // 0. AES-CBC deterministic full-block vector
+    let aes_v = &v["aes_cbc"];
+    let aes_pt: Vec<u8> = (0u8..32).collect();
+    let aes_c = Cipher::new(Method::Aes, aes_v["key"].as_str().unwrap().as_bytes()).unwrap();
+    let aes_ct = aes_c.encrypt(&aes_pt, aes_v["block_size"].as_u64().unwrap() as usize).unwrap();
+    let aes_ct_hex: String = aes_ct.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(aes_ct_hex, aes_v["ciphertext_hex"].as_str().unwrap());
+    assert_eq!(block_hash(&aes_ct), aes_v["sha1"].as_str().unwrap());
+
     // 1. AES-GCM-DET
     let det = &v["aes_gcm_det"];
     let pt: Vec<u8> = (0u8..32).collect();
@@ -185,6 +194,9 @@ fn shared_canonical_vectors_fixture_matches_rust() {
     for (name, node, check_range) in [
         ("single_slice", &packed["single_slice"], false),
         ("split_tail", &packed["split_tail"], true),
+        ("truncated_explicit_size", &packed["truncated_explicit_size"], false),
+        ("truncated_packed", &packed["truncated_packed"], false),
+        ("zero_size_sentinel", &packed["zero_size_sentinel"], false),
     ] {
         let manifest_json = serde_json::json!({
             "block_list": node["block_list"],
@@ -206,15 +218,20 @@ fn shared_canonical_vectors_fixture_matches_rust() {
             ))
             .unwrap();
         let want = hex_decode(node["expected_hex"].as_str().unwrap());
-        let got = rt.block_on(async {
-            use futures_util::StreamExt;
-            let mut s = Box::pin(session.clone().stream(0, want.len() as u64 - 1));
-            let mut buf = Vec::new();
-            while let Some(chunk) = s.next().await {
-                buf.extend_from_slice(&chunk.unwrap());
-            }
-            buf
-        });
+        let got = if want.is_empty() {
+            assert_eq!(session.size(), 0);
+            Vec::new()
+        } else {
+            rt.block_on(async {
+                use futures_util::StreamExt;
+                let mut s = Box::pin(session.clone().stream(0, want.len() as u64 - 1));
+                let mut buf = Vec::new();
+                while let Some(chunk) = s.next().await {
+                    buf.extend_from_slice(&chunk.unwrap());
+                }
+                buf
+            })
+        };
         assert_eq!(got, want, "{name}");
 
         if check_range {
@@ -232,6 +249,16 @@ fn shared_canonical_vectors_fixture_matches_rust() {
             });
             assert_eq!(got_r, want_r, "{name} range");
         }
+    }
+
+    // 5. Shared invalid_manifests must all fail Manifest::parse
+    for bad in v["invalid_manifests"].as_array().unwrap() {
+        let name = bad["name"].as_str().unwrap();
+        let raw_bad = serde_json::to_vec(&bad["manifest"]).unwrap();
+        assert!(
+            aran_core::Manifest::parse(&raw_bad).is_err(),
+            "expected invalid_manifest {name} to be rejected"
+        );
     }
 }
 

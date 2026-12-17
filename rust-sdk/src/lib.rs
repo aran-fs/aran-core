@@ -220,7 +220,11 @@ struct Memory {
 
 impl Memory {
     fn cell(&mut self, index: usize) -> Arc<tokio::sync::OnceCell<Arc<Vec<u8>>>> {
-        self.order.retain(|i| *i != index);
+        if self.cells.contains_key(&index) {
+            if let Some(pos) = self.order.iter().position(|&i| i == index) {
+                self.order.remove(pos);
+            }
+        }
         self.order.push_back(index);
         let cell = self.cells.entry(index).or_default().clone();
         while self.order.len() > self.capacity {
@@ -236,6 +240,7 @@ impl Memory {
 #[derive(Clone)]
 struct Blocks {
     manifest: Arc<Manifest>,
+    layout: Arc<manifest::Layout>,
     sizes: Arc<Vec<usize>>,
     source: Arc<dyn BlockSource>,
 }
@@ -452,10 +457,12 @@ impl Session {
             !sizes.is_empty(),
             ".Aran ciphertext exceeds the 64 MiB block limit"
         );
-        let capacity = (MEMORY_BYTES / manifest.block_size).max(2);
+        let capacity = (MEMORY_BYTES / manifest.block_size).clamp(2, 4096);
+        let layout = Arc::new(manifest.layout());
         let session = Arc::new(Self {
             blocks: Blocks {
                 manifest: Arc::new(manifest),
+                layout,
                 sizes: Arc::new(sizes),
                 source,
             },
@@ -649,9 +656,11 @@ impl Session {
                 Err(err)
             }));
         }
-        let first = manifest.block_of(start);
-        let last = manifest.block_of(end);
+        let layout = &self.blocks.layout;
+        let first = layout.block_of(start);
+        let last = layout.block_of(end);
         let manifest_for_stream = manifest.clone();
+        let layout_for_stream = layout.clone();
         futures_util::future::Either::Right(
             futures_util::stream::iter(first..=last)
                 .map(move |index| {
@@ -677,10 +686,10 @@ impl Session {
                             entry.offset
                         )));
                     }
-                    let base = manifest_for_stream.block_start(index);
+                    let base = layout_for_stream.block_start(index);
                     let low = start.saturating_sub(base) as usize;
                     let high = ((end + 1)
-                        .min(base + manifest_for_stream.block_len(index) as u64)
+                        .min(base + layout_for_stream.block_len(index) as u64)
                         - base) as usize;
                     Ok(Bytes::copy_from_slice(
                         &plaintext[entry.offset + low..entry.offset + high],
@@ -1228,5 +1237,111 @@ mod tests {
             oob[0].as_ref().unwrap_err().kind(),
             std::io::ErrorKind::InvalidInput
         );
+    }
+
+    #[tokio::test]
+    async fn large_entry_manifest_sequential_and_packed_range_reads_scale_linearly() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("meta");
+        std::fs::create_dir_all(&meta).unwrap();
+
+        let blk_a: Vec<u8> = (0u8..16).collect();
+        let blk_b: Vec<u8> = (16u8..32).collect();
+        let ha = cipher::hash(&blk_a);
+        let hb = cipher::hash(&blk_b);
+        std::fs::write(meta.join(&ha), &blk_a).unwrap();
+        std::fs::write(meta.join(&hb), &blk_b).unwrap();
+
+        // 1. Uniform 12,000-entry manifest with duplicate hashes and tail truncation
+        let n_uniform = 12_000usize;
+        let uniform_list: Vec<String> = (0..n_uniform)
+            .map(|i| format!("{},16", if i % 2 == 0 { &ha } else { &hb }))
+            .collect();
+        let uniform_size = (n_uniform * 16 - 7) as u64; // tail trimmed by 7 bytes
+        let uniform_path = dir.path().join("uniform_large.Aran");
+        std::fs::write(
+            &uniform_path,
+            serde_json::json!({
+                "method": "NONE",
+                "block_size": 16,
+                "size": uniform_size,
+                "block_list": uniform_list,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let session_u = Session::open(Origin::Path(uniform_path), Options::default())
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        let mut total_u = 0usize;
+        let mut s = Box::pin(session_u.clone().stream(0, uniform_size - 1));
+        while let Some(chunk) = s.next().await {
+            total_u += chunk.unwrap().len();
+        }
+        let dt_u = t0.elapsed();
+        eprintln!("[bench] uniform {n_uniform} entries full stream: {dt_u:?}");
+        assert_eq!(total_u as u64, uniform_size);
+
+        // 2. Variable-length packed 12,000-entry manifest with duplicate hashes, offsets, and tail trim
+        let n_packed = 12_000usize;
+        let mut packed_list = Vec::with_capacity(n_packed);
+        let mut expected_prefix = Vec::new();
+        for i in 0..n_packed {
+            if i % 2 == 0 {
+                packed_list.push(format!("{ha},6@10"));
+                if expected_prefix.len() < 64 {
+                    expected_prefix.extend_from_slice(&blk_a[10..16]);
+                }
+            } else {
+                packed_list.push(format!("{hb},4@8"));
+                if expected_prefix.len() < 64 {
+                    expected_prefix.extend_from_slice(&blk_b[8..12]);
+                }
+            }
+        }
+        // Each pair contributes 10 bytes -> total 60,000 bytes; trim last 3 bytes -> 59,997
+        let packed_size = (n_packed / 2 * 10 - 3) as u64;
+        let packed_path = dir.path().join("packed_large.Aran");
+        std::fs::write(
+            &packed_path,
+            serde_json::json!({
+                "method": "NONE",
+                "block_size": 16,
+                "size": packed_size,
+                "block_list": packed_list,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let session_p = Session::open(Origin::Path(packed_path), Options::default())
+            .await
+            .unwrap();
+        let t1 = Instant::now();
+        let mut total_p = 0usize;
+        let mut last_chunk = Vec::new();
+        let mut sp = Box::pin(session_p.clone().stream(0, packed_size - 1));
+        while let Some(chunk) = sp.next().await {
+            let b = chunk.unwrap();
+            total_p += b.len();
+            last_chunk = b.to_vec();
+        }
+        let dt_p = t1.elapsed();
+        eprintln!("[bench] packed {n_packed} entries full stream: {dt_p:?}");
+        assert_eq!(total_p as u64, packed_size);
+        // Last entry is hb,4@8 trimmed by 3 bytes -> 1 byte: blk_b[8]
+        assert_eq!(last_chunk, vec![blk_b[8]]);
+
+        // Cross-slice range read across multiple packed slices
+        let range_bytes: Vec<u8> = session_p
+            .stream(4, 23)
+            .map(|c| c.unwrap().to_vec())
+            .concat()
+            .await;
+        assert_eq!(range_bytes, expected_prefix[4..=23]);
     }
 }

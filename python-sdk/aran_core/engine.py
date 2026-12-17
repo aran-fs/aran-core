@@ -163,6 +163,9 @@ def save_block(data: bytes, file_name: str, storage_path=None):
 
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_BLOCK_BYTES = 64 * 1024 * 1024
+AES_GCM_OVERHEAD = 28  # 12-byte nonce + 16-byte tag
+SM4_PKCS7_OVERHEAD = 16
+MAX_CIPHERTEXT_BYTES = MAX_BLOCK_BYTES + AES_GCM_OVERHEAD
 MAX_ENTRIES = 200_000
 DEFAULT_BLOCK_SIZE = 4 * 1024 * 1024
 DEFAULT_KEY = b'Yes,We_Loving_U.'
@@ -175,14 +178,14 @@ def get_block(file_name: str, storage_path=None):
     try:
         with open(file_path, "rb") as f:
             st = os.fstat(f.fileno())
-            if st.st_size > MAX_BLOCK_BYTES:
+            if st.st_size > MAX_CIPHERTEXT_BYTES:
                 raise ValueError(
-                    f"block {file_name} exceeds maximum allowed size ({st.st_size} > {MAX_BLOCK_BYTES})"
+                    f"block {file_name} exceeds maximum allowed size ({st.st_size} > {MAX_CIPHERTEXT_BYTES})"
                 )
-            data = f.read(MAX_BLOCK_BYTES + 1)
-            if len(data) > MAX_BLOCK_BYTES:
+            data = f.read(MAX_CIPHERTEXT_BYTES + 1)
+            if len(data) > MAX_CIPHERTEXT_BYTES:
                 raise ValueError(
-                    f"block {file_name} exceeds maximum allowed size (> {MAX_BLOCK_BYTES})"
+                    f"block {file_name} exceeds maximum allowed size (> {MAX_CIPHERTEXT_BYTES})"
                 )
     except FileNotFoundError:
         return None
@@ -220,6 +223,35 @@ def _hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int = 32) -> byte
         okm.extend(t)
         counter += 1
     return bytes(okm[:length])
+
+
+def _load_rsa_private_key(key: bytes):
+    """Parse a PKCS#1 PEM RSA private key (raises ValueError on public or invalid keys)."""
+    if _rsa is None:
+        raise ImportError("rsa package is required for RSA method (pip install aran-core[legacy])")
+    try:
+        return _rsa.PrivateKey.load_pkcs1(key, "PEM")
+    except Exception as e:
+        raise ValueError(f"invalid RSA private key PEM: {e}") from e
+
+
+def _load_rsa_public_key(key: bytes):
+    """Parse an RSA public key PEM, or derive the public key from an RSA private key PEM."""
+    if _rsa is None:
+        raise ImportError("rsa package is required for RSA method (pip install aran-core[legacy])")
+    for loader in (
+        lambda k: _rsa.PublicKey.load_pkcs1(k, "PEM"),
+        lambda k: _rsa.PublicKey.load_pkcs1_openssl_pem(k),
+    ):
+        try:
+            return loader(key)
+        except Exception:
+            pass
+    try:
+        priv = _rsa.PrivateKey.load_pkcs1(key, "PEM")
+        return _rsa.PublicKey(priv.n, priv.e)
+    except Exception as e:
+        raise ValueError(f"invalid RSA public or private key PEM: {e}") from e
 
 
 def encrypt_block(data: bytes, method: str, key: bytes, block_size: int):
@@ -267,6 +299,8 @@ def encrypt_block(data: bytes, method: str, key: bytes, block_size: int):
         return nonce + ciphertext + tag
     elif method == "BLOWFISH":
         # BlowFish ECB
+        if block_size % 8 != 0:
+            raise ValueError(f"BLOWFISH block_size ({block_size}) must be a multiple of 8")
         if _blowfish is None:
             raise ImportError("blowfish package is required for BLOWFISH method (pip install aran-core[legacy])")
         password = (key * 56)[0:56] if len(key) < 4 else key[0:56]
@@ -278,9 +312,18 @@ def encrypt_block(data: bytes, method: str, key: bytes, block_size: int):
             raise ImportError("rsa package is required for RSA method (pip install aran-core[legacy])")
         if key == DEFAULT_KEY:
             key = b'-----BEGIN RSA PUBLIC KEY-----\nMEgCQQCSPKoXDppbQj7c9RsmUc15NLSkVqNzCdjU+sy8BjOJyHhz3mG5iX1Qpfse\ngFvn7xhCGeAgX+2veKHAnn2tQo3/AgMBAAE=\n-----END RSA PUBLIC KEY-----\n'
-        public_key = _rsa.PublicKey.load_pkcs1(key, "PEM")
-        return b"".join([_rsa.encrypt(data[window:window + _rsa_byte_size(public_key.n) - 11], public_key) for window in
-                         range(0, len(data), _rsa_byte_size(public_key.n) - 11)])
+        public_key = _load_rsa_public_key(key)
+        mod_bytes = _rsa_byte_size(public_key.n)
+        chunk_bytes = mod_bytes - 11
+        if chunk_bytes <= 0:
+            raise ValueError(f"RSA modulus too small ({mod_bytes} bytes)")
+        expected_ct = ((block_size + chunk_bytes - 1) // chunk_bytes) * mod_bytes
+        if expected_ct > MAX_BLOCK_BYTES:
+            raise ValueError(
+                f"RSA ciphertext size ({expected_ct}) exceeds maximum allowed size ({MAX_BLOCK_BYTES})"
+            )
+        return b"".join([_rsa.encrypt(data[window:window + chunk_bytes], public_key) for window in
+                         range(0, len(data), chunk_bytes)])
     elif method == "SM4":
         # SM4 ECB
         if _gmssl_sm4 is None:
@@ -359,6 +402,10 @@ def decrypt_block(data: bytes, method: str, key: bytes, file_block_size: int, bl
         block = aes_crypto.decrypt(data)
     elif method == "BLOWFISH":
         # BlowFish ECB
+        if len(data) % 8 != 0:
+            raise ValueError(f"invalid BLOWFISH ciphertext length: {len(data)}")
+        if block_size is not None and len(data) != block_size:
+            raise ValueError(f"invalid BLOWFISH ciphertext length: {len(data)} != {block_size}")
         if _blowfish is None:
             raise ImportError("blowfish package is required for BLOWFISH method (pip install aran-core[legacy])")
         password = (key * 56)[0:56] if len(key) < 4 else key[0:56]
@@ -371,8 +418,22 @@ def decrypt_block(data: bytes, method: str, key: bytes, file_block_size: int, bl
         if key == DEFAULT_KEY:
             key = b'-----BEGIN RSA PRIVATE KEY-----\nMIIBPAIBAAJBAJI8qhcOmltCPtz1GyZRzXk0tKRWo3MJ2NT6zLwGM4nIeHPeYbmJ\nfVCl+x6AW+fvGEIZ4CBf7a94ocCefa1Cjf8CAwEAAQJAYSkLPYyHQ/DswXPcmQYq\nxcgd6T5jFLDLLx5/XsGjgxVZQUtwXu1NmvCXfmyJkj32CaNsQFz2pAaDHqw92O9F\nIQIjAMXGllAAqNEY+7T1cNvL51QPngZ6eBLgX7OJJ3roGZKKoY8CHwC9SdjL9fB6\nm3IM35ZKxaX5vF/G7Dp+4KD/VO9UNJECIwCYsXe/kKLFvQoobg6SQ9z3047n5Ynq\n2PxKOqwWgjesIggVAh4YcAlCQ805NwphaRhRLPVBqbU/zE29Bakjbca8O1ECIimC\nwmcx8tnSh75d2jlMUF7dRfvWil3cnqZ4/7YEyKvMqqo=\n-----END RSA PRIVATE KEY-----\n'
         private_key = _rsa.PrivateKey.load_pkcs1(key, "PEM")
-        block = b''.join([_rsa.decrypt(data[window:window + _rsa_byte_size(private_key.n)], private_key) for window in
-                          range(0, len(data), _rsa_byte_size(private_key.n))])
+        mod_bytes = _rsa_byte_size(private_key.n)
+        chunk_bytes = mod_bytes - 11
+        if chunk_bytes <= 0:
+            raise ValueError(f"RSA modulus too small ({mod_bytes} bytes)")
+        if block_size is not None:
+            expected_ct = ((block_size + chunk_bytes - 1) // chunk_bytes) * mod_bytes
+            if expected_ct > MAX_BLOCK_BYTES:
+                raise ValueError(
+                    f"RSA ciphertext size ({expected_ct}) exceeds maximum allowed size ({MAX_BLOCK_BYTES})"
+                )
+            if len(data) != expected_ct:
+                raise ValueError(f"invalid RSA ciphertext length: {len(data)} != {expected_ct}")
+        elif len(data) % mod_bytes != 0:
+            raise ValueError(f"invalid RSA ciphertext length: {len(data)}")
+        block = b''.join([_rsa.decrypt(data[window:window + mod_bytes], private_key) for window in
+                          range(0, len(data), mod_bytes)])
     elif method == "SM4":
         # SM4 ECB: support both Python PKCS#7 framing and Go raw ECB framing per ARAN-FORMAT.md §4.5
         if _gmssl_sm4 is None:
@@ -763,6 +824,7 @@ class AranBlockDefine:
         data_hash = hashlib.sha1(data).hexdigest().upper()
         if data_hash != self.data_hash:
             self.data_size = len(self.data)
+            self.data_offset = 0
             self.data_change = True
             self.data_hash = data_hash
             self.data_2_block()
@@ -781,6 +843,7 @@ class AranBlockDefine:
         else:
             self.data = new
         self.data_size = len(self.data)
+        self.data_offset = 0
         self.data_hash = ""
         # Defer encryption until save() or ciphertext/hash inspection so
         # multiple partial writes to the same block encrypt once.
@@ -992,7 +1055,7 @@ class AranFileDefine:
             if len(parts) != 2:
                 raise ValueError(f"malformed block_list entry at index {idx}: {block_info!r}")
             block_hash = validate_block_hash(parts[0])
-            size_spec = parts[1].strip()
+            size_spec = parts[1]
             at_parts = size_spec.split("@")
             if len(at_parts) > 2 or not re.fullmatch(r"[0-9]+", at_parts[0]):
                 raise ValueError(f"invalid block data_size at index {idx}: {parts[1]!r}")
@@ -1062,6 +1125,44 @@ class AranFileDefine:
             self.block_list.append(block)
         return self
 
+    def _clip_blocks_to_size(self, drop_empty_sentinel: bool = False):
+        """Normalize block_list so entries match the logical file length ``self.size``.
+
+        When ``self.size == 0``, preserves an already-canonical single sentinel
+        ``(data_size == 0, data_offset == 0)`` unless ``drop_empty_sentinel`` is
+        requested (used before mutating writes).
+        """
+        if self.size <= 0:
+            self.size = 0
+            if (not drop_empty_sentinel
+                    and len(self.block_list) == 1
+                    and self.block_list[0].data_size == 0
+                    and (getattr(self.block_list[0], "data_offset", 0) or 0) == 0
+                    and self.block_list[0]._block_hash):
+                return
+            self.block_list = []
+            return
+
+        kept = []
+        acc = 0
+        for blk in self.block_list:
+            if acc >= self.size:
+                break
+            if acc + blk.data_size > self.size:
+                keep = self.size - acc
+                if blk.ready() or blk.data:
+                    blk.data = blk.data[:keep]
+                    blk.data_size = keep
+                    blk.data_hash = hashlib.sha1(blk.data).hexdigest().upper()
+                else:
+                    blk.data_size = keep
+                kept.append(blk)
+                acc = self.size
+                break
+            kept.append(blk)
+            acc += blk.data_size
+        self.block_list = kept
+
     def save_file(self, file_path, embed_key=False, password=None,
                   kem_public_key=None, kem: str = KEY_WRAP_KEM_DEFAULT):
         """Write the JSON manifest.
@@ -1075,10 +1176,14 @@ class AranFileDefine:
         ``kem_public_key`` > ``password`` > ``embed_key``.
         """
         key_bytes = self.key.encode("utf-8") if isinstance(self.key, str) else bytes(self.key or b"")
-        if (kem_public_key is not None or password is not None) and (not key_bytes or key_bytes == DEFAULT_KEY):
+        wrapping = kem_public_key is not None or password is not None
+        if wrapping and (not key_bytes or key_bytes == DEFAULT_KEY):
             raise ValueError(
                 "refusing to wrap the public default key; pass an explicit secret key to AranFileDefine(key=...) before writing blocks"
             )
+        if normalize_method(self.method) == "RSA" and (wrapping or (embed_key and key_bytes and key_bytes != DEFAULT_KEY)):
+            _load_rsa_private_key(key_bytes)
+        self._clip_blocks_to_size(drop_empty_sentinel=False)
         block_list = []
         self.size = 0
         for block in self.block_list:
@@ -1102,6 +1207,7 @@ class AranFileDefine:
             sentinel.data = b""
             sentinel.data_size = 0
             sentinel.save()
+            self.block_list = [sentinel]
             block_list.append(f"{sentinel.block_hash},0")
             self.size = 0
         logger.debug("saving manifest %s: %d blocks, %d bytes", file_path, len(block_list), self.size)
@@ -1179,35 +1285,121 @@ class AranFileDefine:
         return data
 
     def write_range(self, start: int, end: int, data: bytes):
+        if start < 0:
+            raise ValueError(f"negative write position: {start}")
+        if end <= start:
+            return self
+        payload = data[0:end - start]
+        if not payload:
+            return self
         if start > self.size:
             start = self.size
-        data = data[0:end - start]
-        if start >= end:
-            return self
-        start_block = start // self.block_size
-        start_block_range = start % self.block_size
-        end_block = end // self.block_size
-        end_block_range = end % self.block_size
-        if end_block_range == 0:
-            end_block -= 1
-            end_block_range = self.block_size
-        for block_index in range(start_block, end_block + 1):
-            try:
-                block = self.block_list[block_index]
-            except IndexError:
-                block = AranBlockDefine(block_size=self.block_size, method=self.method, key=self.key,
-                                        storage_path=self.storage_path, block_source=self.block_source)
-                self.block_list.append(block)
-            if not block.ready():
-                block.warmup()
-            block_range_start = start_block_range if block_index == start_block else 0
-            block_range_end = end_block_range if block_index == end_block else self.block_size
-            block.set_data_range(
-                block_range_start, block_range_end, data[
-                                                    block_index * self.block_size - start + block_range_start:
-                                                    block_index * self.block_size - start + block_range_end
-                                                    ])
-        self.size = max(self.size, start + len(data))
+        end = start + len(payload)
+
+        # Clip trailing/truncated entries before mutating so writes respect
+        # the logical EOF (and never expose bytes past an explicit manifest size).
+        self._clip_blocks_to_size(drop_empty_sentinel=True)
+
+        # Locate touched logical spans and find the earliest block that must be
+        # re-chunked.  Re-encrypting a block clears its data_offset to 0, so a
+        # modified short interior block (data_size < block_size) would violate
+        # ARAN-FORMAT.md §2.3 unless re-chunked from that point onward.
+        spans = []
+        acc = 0
+        rechunk_from = None
+        rechunk_base = 0
+        for idx, blk in enumerate(self.block_list):
+            b_start = acc
+            b_end = acc + blk.data_size
+            spans.append((b_start, b_end))
+            acc = b_end
+            if rechunk_from is None and b_end > start and b_start < end:
+                is_last = idx == len(self.block_list) - 1
+                if blk.data_size < self.block_size and (not is_last or end > self.size):
+                    rechunk_from = idx
+                    rechunk_base = b_start
+
+        if rechunk_from is None and end > self.size:
+            if not self.block_list:
+                rechunk_from = 0
+                rechunk_base = 0
+            else:
+                last_blk = self.block_list[-1]
+                last_off = getattr(last_blk, "data_offset", 0) or 0
+                if last_blk.data_size < self.block_size and last_off == 0:
+                    rechunk_from = len(self.block_list) - 1
+                    rechunk_base = spans[-1][0]
+                else:
+                    rechunk_from = len(self.block_list)
+                    rechunk_base = acc
+
+        # Pre-warmup every block whose existing bytes are needed BEFORE mutating
+        # anything in memory, so a missing/corrupt block leaves state intact.
+        limit = len(self.block_list) if rechunk_from is None else rechunk_from
+        for idx in range(limit):
+            b_start, b_end = spans[idx]
+            if b_end <= start or b_start >= end:
+                continue
+            blk = self.block_list[idx]
+            rs = max(0, start - b_start)
+            re_off = min(blk.data_size, end - b_start)
+            if not blk.ready() and not (rs == 0 and re_off == blk.data_size):
+                blk.warmup()
+        if rechunk_from is not None:
+            for blk in self.block_list[rechunk_from:]:
+                if not blk.ready():
+                    blk.warmup()
+
+        # Copy-on-write updates for untouched-geometry blocks strictly before rechunk_from.
+        for idx in range(limit):
+            b_start, b_end = spans[idx]
+            if b_end <= start or b_start >= end:
+                continue
+            blk = self.block_list[idx]
+            rs = max(0, start - b_start)
+            re_off = min(blk.data_size, end - b_start)
+            p_start = (b_start + rs) - start
+            p_end = (b_start + re_off) - start
+            if not blk.ready() and rs == 0 and re_off == blk.data_size:
+                blk.data = payload[p_start:p_end]
+                blk.data_size = len(blk.data)
+                blk.data_offset = 0
+                blk.data_hash = ""
+                blk.data_change = True
+                blk.is_ready = True
+            else:
+                blk.set_data_range(rs, re_off, payload[p_start:p_end])
+
+        # Re-chunk the suffix from rechunk_from onward into canonical block_size chunks.
+        if rechunk_from is not None:
+            buf = bytearray()
+            for blk in self.block_list[rechunk_from:]:
+                buf.extend(blk.data)
+            w_start = max(start, rechunk_base)
+            rel_start = w_start - rechunk_base
+            rel_end = end - rechunk_base
+            p_start = w_start - start
+            buf[rel_start:rel_end] = payload[p_start:]
+
+            new_blocks = []
+            for off in range(0, len(buf), self.block_size):
+                chunk = bytes(buf[off:off + self.block_size])
+                blk = AranBlockDefine(
+                    block_size=self.block_size,
+                    method=self.method,
+                    key=self.key,
+                    data_size=len(chunk),
+                    storage_path=self.storage_path,
+                    block_source=self.block_source,
+                    data_offset=0,
+                )
+                blk.data = chunk
+                blk.data_change = True
+                blk.is_ready = True
+                new_blocks.append(blk)
+            self.block_list[rechunk_from:] = new_blocks
+
+        self.size = max(self.size, end)
         return self
 
     def write(self, data: bytes):

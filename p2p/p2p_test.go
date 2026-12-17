@@ -694,3 +694,30 @@ func TestPacerBurstPruneThrottled(t *testing.T) {
 		t.Fatalf("expected burst prune cooldown to throttle immediate full-map rescan")
 	}
 }
+
+func TestP2PReassemblyMaxAEADBlockBounds(t *testing.T) {
+	// 64 MiB + 28 bytes = 67,108,892 bytes -> 47,934 full 1400-byte fragments + 1,292-byte final fragment.
+	const aeadMax = aran.MaxBlockBytes + 28
+	fullFrags := aeadMax / MaxFragmentDataSize
+	lastLen := aeadMax % MaxFragmentDataSize
+	tot := fullFrags + 1
+	if lastLen == 0 || lastLen >= MaxFragmentDataSize {
+		t.Fatalf("expected short final fragment, got %d", lastLen)
+	}
+	if !reassemblyTotalAllowed(tot) {
+		t.Fatalf("expected tot=%d (for 64 MiB + 28 B) to pass pre-allocation check", tot)
+	}
+	if reassemblyTotalAllowed(tot + 1) {
+		t.Fatalf("expected tot=%d to be rejected before allocation", tot+1)
+	}
+	// Cumulative bytes of 47,934*1400 + 1,292 must pass; +1 byte (1,293) must be rejected.
+	if !reassemblyBytesAllowed(fullFrags*MaxFragmentDataSize, lastLen) {
+		t.Fatalf("expected exact 64 MiB + 28 B cumulative bytes to pass")
+	}
+	if reassemblyBytesAllowed(fullFrags*MaxFragmentDataSize, lastLen+1) {
+		t.Fatalf("expected 64 MiB + 29 B cumulative bytes to be rejected")
+	}
+	if reassemblyBytesAllowed(fullFrags*MaxFragmentDataSize, MaxFragmentDataSize) {
+		t.Fatalf("expected 47935*1400 cumulative bytes to be rejected")
+	}
+}

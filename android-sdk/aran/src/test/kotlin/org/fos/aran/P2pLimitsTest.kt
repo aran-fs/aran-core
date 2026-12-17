@@ -16,9 +16,9 @@ class P2pLimitsTest {
     @Test fun capacityBoundsBytesAndConcurrentFetches() {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
         val budget = FetchBudget()
-        budget.acquire(64 * 1024 * 1024, deadline)
+        budget.acquire(AranLimits.MAX_CIPHERTEXT_BYTES, deadline)
         assertThrows(IOException::class.java) { budget.acquire(1, System.nanoTime()) }
-        budget.release(64 * 1024 * 1024)
+        budget.release(AranLimits.MAX_CIPHERTEXT_BYTES)
         repeat(4) { budget.acquire(1, deadline) }
         assertThrows(IOException::class.java) { budget.acquire(1, System.nanoTime()) }
         repeat(4) { budget.release(1) }
@@ -28,13 +28,13 @@ class P2pLimitsTest {
     @Test fun closeWakesCapacityWaiters() {
         val budget = FetchBudget()
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        budget.acquire(64 * 1024 * 1024, deadline)
+        budget.acquire(AranLimits.MAX_CIPHERTEXT_BYTES, deadline)
         val executor = Executors.newSingleThreadExecutor()
         try {
             val waiting = executor.submit { assertThrows(IOException::class.java) { budget.acquire(1, deadline) } }
             budget.close()
             waiting.get(1, TimeUnit.SECONDS)
-        } finally { budget.release(64 * 1024 * 1024); executor.shutdownNow() }
+        } finally { budget.release(AranLimits.MAX_CIPHERTEXT_BYTES); executor.shutdownNow() }
     }
 
     @Test fun probeStateHasGlobalCapAndReleaseReclaimsIt() {
@@ -90,7 +90,7 @@ class P2pLimitsTest {
         assertThrows(IllegalArgumentException::class.java) { AranP2pOptions("test", staticPeers = List(1001) { endpoint }) }
         val source = P2pBlockSource(AranP2pOptions("test", staticPeers = listOf(endpoint)))
         assertEquals(0, source.localPort)
-        for (size in listOf(0, -1, 64 * 1024 * 1024 + 1)) {
+        for (size in listOf(0, -1, AranLimits.MAX_CIPHERTEXT_BYTES + 1)) {
             assertThrows(IllegalArgumentException::class.java) { source.fetch("A".repeat(40), size) }
         }
         source.close()

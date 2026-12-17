@@ -1,5 +1,7 @@
 //! Block encryption & decryption for every `.Aran` method (Metafile ARAN-FORMAT.md §4).
-use super::manifest::{Method, DEFAULT_KEY, MAX_BLOCK_BYTES};
+use super::manifest::{
+    Method, DEFAULT_KEY, MAX_BLOCK_BYTES, MAX_CIPHERTEXT_BYTES, SM4_PKCS7_OVERHEAD,
+};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use cipher::{
     generic_array::GenericArray, BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut,
@@ -149,13 +151,17 @@ impl Cipher {
         })
     }
 
+    pub(crate) fn has_rsa_private_key(&self) -> bool {
+        self.rsa.as_ref().is_some_and(|r| r.private.is_some())
+    }
+
     /// Possible ciphertext lengths of one block, in the order the reader tries them.
     pub fn ciphertext_sizes(&self, block_size: usize) -> Vec<usize> {
         match self.method {
             Method::Aes | Method::Blowfish | Method::None => vec![block_size],
             Method::AesGcm | Method::AesGcmDet => {
                 let framed = block_size.saturating_add(AES_GCM_OVERHEAD);
-                if framed <= MAX_BLOCK_BYTES {
+                if framed <= MAX_CIPHERTEXT_BYTES {
                     vec![framed]
                 } else {
                     Vec::new()
@@ -174,7 +180,7 @@ impl Cipher {
                 // PKCS#7 framing (Python / Android writers) first, then Go raw ECB.
                 let mut sizes = Vec::with_capacity(2);
                 let padded = (block_size / 16 + 1) * 16;
-                if padded <= MAX_BLOCK_BYTES {
+                if padded <= MAX_BLOCK_BYTES + SM4_PKCS7_OVERHEAD {
                     sizes.push(padded);
                 }
                 if block_size.is_multiple_of(16) {
@@ -323,8 +329,8 @@ impl Cipher {
             }
             Method::AesGcm | Method::AesGcmDet => {
                 ensure!(
-                    block_size.saturating_add(AES_GCM_OVERHEAD) <= MAX_BLOCK_BYTES,
-                    "AES-GCM ciphertext exceeds 64 MiB limit"
+                    block_size.saturating_add(AES_GCM_OVERHEAD) <= MAX_CIPHERTEXT_BYTES,
+                    "AES-GCM ciphertext exceeds 64 MiB + 28 B limit"
                 );
                 let deterministic = self.method == Method::AesGcmDet;
                 let info = if deterministic { AES_GCM_DET_ENC_INFO } else { AES_GCM_INFO };
@@ -372,8 +378,8 @@ impl Cipher {
                 // Python/Android PKCS#7 ECB framing per ARAN-FORMAT.md §4.5
                 let pad_len = 16 - (padded.len() % 16);
                 ensure!(
-                    padded.len().saturating_add(pad_len) <= MAX_BLOCK_BYTES,
-                    "SM4 PKCS#7 ciphertext exceeds 64 MiB limit"
+                    padded.len().saturating_add(pad_len) <= MAX_BLOCK_BYTES + SM4_PKCS7_OVERHEAD,
+                    "SM4 PKCS#7 ciphertext exceeds 64 MiB + 16 B limit"
                 );
                 let engine = sm4::Sm4::new_from_slice(&repeat(&self.key, 16)).expect("16-byte key");
                 let mut out = padded;
@@ -540,5 +546,35 @@ mod tests {
             .unwrap();
         assert_eq!(plain, b"abcd");
         assert_eq!(hash(b"abc"), "A9993E364706816ABA3E25717850C26C9CD0D89D");
+    }
+
+    #[test]
+    fn max_block_size_aead_and_per_cipher_ciphertext_bounds() {
+        for method in [Method::AesGcm, Method::AesGcmDet] {
+            let c = Cipher::new(method, b"max-64mib-key").unwrap();
+            assert_eq!(
+                c.ciphertext_sizes(MAX_BLOCK_BYTES),
+                vec![MAX_BLOCK_BYTES + AES_GCM_OVERHEAD]
+            );
+            let ct = c.encrypt(b"X", MAX_BLOCK_BYTES).unwrap();
+            assert_eq!(ct.len(), MAX_BLOCK_BYTES + AES_GCM_OVERHEAD);
+            let pt = c.decrypt(&ct, MAX_BLOCK_BYTES).unwrap();
+            assert_eq!(pt.len(), MAX_BLOCK_BYTES);
+            assert_eq!(pt[0], b'X');
+        }
+        // AES/BLOWFISH/NONE never get +28 overhead
+        assert_eq!(
+            Cipher::new(Method::Aes, b"k").unwrap().ciphertext_sizes(MAX_BLOCK_BYTES),
+            vec![MAX_BLOCK_BYTES]
+        );
+        // SM4 PKCS#7 at 64 MiB is 64 MiB + 16 (not +28); raw ECB is 64 MiB
+        assert_eq!(
+            Cipher::new(Method::Sm4, b"k").unwrap().ciphertext_sizes(MAX_BLOCK_BYTES),
+            vec![MAX_BLOCK_BYTES + 16, MAX_BLOCK_BYTES]
+        );
+        // RSA at 64 MiB expands beyond 64 MiB and must be rejected before encryption
+        let rsa = Cipher::new(Method::Rsa, b"").unwrap();
+        assert!(rsa.ciphertext_sizes(MAX_BLOCK_BYTES).is_empty());
+        assert!(rsa.encrypt(b"X", MAX_BLOCK_BYTES).is_err());
     }
 }

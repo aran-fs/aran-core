@@ -461,3 +461,333 @@ func TestEncryptStreamNoneNoBufferAliasing(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestExplicitSizeAndStrictEntryGrammar(t *testing.T) {
+	pool := newMemPool()
+	aData := []byte("0123456789abcdef")
+	bData := []byte("ghijklmnopqrstuv")
+	ha, err := pool.UploadBlock(context.Background(), aData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hb, err := pool.UploadBlock(context.Background(), bData)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readCases := []struct {
+		name     string
+		raw      string
+		expected []byte
+	}{
+		{
+			name:     "missing_size_defaults_to_sum",
+			raw:      fmt.Sprintf(`{"block_list":["%s,16"],"block_size":16,"method":"NONE"}`, ha),
+			expected: aData,
+		},
+		{
+			name:     "equal_size",
+			raw:      fmt.Sprintf(`{"block_list":["%s,16"],"block_size":16,"method":"NONE","size":16}`, ha),
+			expected: aData,
+		},
+		{
+			name:     "smaller_size_single_block",
+			raw:      fmt.Sprintf(`{"block_list":["%s,16"],"block_size":16,"method":"NONE","size":4}`, ha),
+			expected: []byte("0123"),
+		},
+		{
+			name:     "smaller_size_multi_block_first",
+			raw:      fmt.Sprintf(`{"block_list":["%s,16","%s,16"],"block_size":16,"method":"NONE","size":4}`, ha, hb),
+			expected: []byte("0123"),
+		},
+		{
+			name:     "smaller_size_multi_block_second",
+			raw:      fmt.Sprintf(`{"block_list":["%s,16","%s,16"],"block_size":16,"method":"NONE","size":20}`, ha, hb),
+			expected: []byte("0123456789abcdefghij"),
+		},
+		{
+			name:     "smaller_size_packed",
+			raw:      fmt.Sprintf(`{"block_list":["%s,6@10","%s,4"],"block_size":16,"method":"NONE","size":8}`, ha, hb),
+			expected: []byte("abcdefgh"),
+		},
+		{
+			name:     "zero_size_canonical_sentinel",
+			raw:      fmt.Sprintf(`{"block_list":["%s,0"],"block_size":16,"method":"NONE","size":0}`, ha),
+			expected: []byte{},
+		},
+		{
+			name:     "zero_size_truncated_compat",
+			raw:      fmt.Sprintf(`{"block_list":["%s,16"],"block_size":16,"method":"NONE","size":0}`, ha),
+			expected: []byte{},
+		},
+	}
+
+	for _, tc := range readCases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := ParseManifest([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("ParseManifest(%s): %v", tc.name, err)
+			}
+			if m.Size != int64(len(tc.expected)) {
+				t.Fatalf("Size = %d, want %d", m.Size, len(tc.expected))
+			}
+			r := NewReader(context.Background(), m, nil, pool, 0)
+			defer r.Close()
+			got, err := io.ReadAll(r)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if !bytes.Equal(got, tc.expected) {
+				t.Fatalf("got %q, want %q", got, tc.expected)
+			}
+		})
+	}
+
+	invalid := []string{
+		fmt.Sprintf(`{"block_list":["%s,16"],"block_size":16,"method":"NONE","size":17}`, ha),  // size > sum
+		fmt.Sprintf(`{"block_list":["%s,16"],"block_size":16,"method":"NONE","size":-1}`, ha),  // negative size
+		fmt.Sprintf(`{"block_list":["%s, 4"],"block_size":16,"method":"NONE","size":4}`, ha),   // leading space on size
+		fmt.Sprintf(`{"block_list":["%s,4 "],"block_size":16,"method":"NONE","size":4}`, ha),   // trailing space on size
+		fmt.Sprintf(`{"block_list":[" %s,4"],"block_size":16,"method":"NONE","size":4}`, ha),   // leading space on hash
+		fmt.Sprintf(`{"block_list":["%s ,4"],"block_size":16,"method":"NONE","size":4}`, ha),   // trailing space on hash
+		fmt.Sprintf(`{"block_list":["%s,4@ 0"],"block_size":16,"method":"NONE","size":4}`, ha), // space in offset
+		fmt.Sprintf(`{"block_list":["%s,4,8"],"block_size":16,"method":"NONE","size":4}`, ha),  // third comma column
+	}
+	for _, raw := range invalid {
+		if _, err := ParseManifest([]byte(raw)); err == nil {
+			t.Fatalf("expected ParseManifest error for %s", raw)
+		}
+	}
+}
+
+func TestBlockSizeAlignmentValidation(t *testing.T) {
+	key := []byte("alignment-secret-key")
+
+	// Reject unaligned AES (15, 17, 31, 33) and BLOWFISH (7, 9, 15, 17) across all write paths before uploading.
+	badCases := []struct {
+		method    string
+		blockSize int
+	}{
+		{"AES", 15},
+		{"AES", 17},
+		{"AES", 31},
+		{"AES", 33},
+		{"BLOWFISH", 7},
+		{"BLOWFISH", 9},
+		{"BLOWFISH", 15},
+		{"BLOWFISH", 17},
+	}
+	for _, tc := range badCases {
+		t.Run(fmt.Sprintf("reject_%s_%d", tc.method, tc.blockSize), func(t *testing.T) {
+			if _, _, err := EncryptBlock([]byte("ok"), tc.method, key, tc.blockSize); err == nil {
+				t.Fatalf("EncryptBlock(%s, %d) should fail", tc.method, tc.blockSize)
+			}
+			u := &trackingUploader{pool: newMemPool()}
+			opts := EncryptOptions{Method: tc.method, BlockSize: tc.blockSize, Key: key}
+			if _, _, err := EncryptStream(context.Background(), bytes.NewReader([]byte("ok")), opts, u); err == nil {
+				t.Fatalf("EncryptStream(%s, %d) non-empty should fail", tc.method, tc.blockSize)
+			}
+			if _, _, err := EncryptStream(context.Background(), bytes.NewReader(nil), opts, u); err == nil {
+				t.Fatalf("EncryptStream(%s, %d) empty should fail", tc.method, tc.blockSize)
+			}
+			if _, _, _, err := EncryptFullBlocks(context.Background(), bytes.NewReader(bytes.Repeat([]byte("A"), tc.blockSize)), opts, u); err == nil {
+				t.Fatalf("EncryptFullBlocks(%s, %d) should fail", tc.method, tc.blockSize)
+			}
+			if _, err := PackFragments(context.Background(), []PackFragment{{ID: "a", Data: []byte("ok")}}, opts, "hybrid", u); err == nil {
+				t.Fatalf("PackFragments(%s, %d) should fail", tc.method, tc.blockSize)
+			}
+			if _, err := EncryptZeroSentinel(context.Background(), opts, "", u); err == nil {
+				t.Fatalf("EncryptZeroSentinel(%s, %d) should fail", tc.method, tc.blockSize)
+			}
+			if u.uploadCalls.Load() != 0 || u.checkCalls.Load() != 0 {
+				t.Fatalf("expected 0 uploader calls on invalid alignment, got check=%d upload=%d", u.checkCalls.Load(), u.uploadCalls.Load())
+			}
+		})
+	}
+
+	// Accept valid adjacent aligned values (AES: 16, 32; BLOWFISH: 8, 16, 24) for empty, short tail, and multi-block.
+	goodCases := []struct {
+		method    string
+		blockSize int
+	}{
+		{"AES", 16},
+		{"AES", 32},
+		{"BLOWFISH", 8},
+		{"BLOWFISH", 16},
+		{"BLOWFISH", 24},
+	}
+	for _, tc := range goodCases {
+		t.Run(fmt.Sprintf("accept_%s_%d", tc.method, tc.blockSize), func(t *testing.T) {
+			for _, payload := range [][]byte{{}, []byte("ok"), bytes.Repeat([]byte("Z"), tc.blockSize+3)} {
+				pool := newMemPool()
+				m, raw, err := EncryptStream(context.Background(), bytes.NewReader(payload), EncryptOptions{
+					Method:    tc.method,
+					BlockSize: tc.blockSize,
+					Key:       key,
+				}, pool)
+				if err != nil {
+					t.Fatalf("EncryptStream(%s, %d, len=%d): %v", tc.method, tc.blockSize, len(payload), err)
+				}
+				parsed, err := ParseManifest(raw)
+				if err != nil {
+					t.Fatalf("ParseManifest: %v", err)
+				}
+				r := NewReader(context.Background(), parsed, key, pool, 0)
+				got, err := io.ReadAll(r)
+				r.Close()
+				if err != nil || !bytes.Equal(got, payload) {
+					t.Fatalf("roundtrip mismatch (method=%s bs=%d len=%d): err=%v got=%d", tc.method, tc.blockSize, len(payload), err, len(got))
+				}
+				if m.BlockSize != tc.blockSize {
+					t.Fatalf("manifest BlockSize=%d != %d", m.BlockSize, tc.blockSize)
+				}
+			}
+		})
+	}
+}
+
+func TestMaxBlockSizeAEADAndPerCipherFraming(t *testing.T) {
+	key := []byte("max-64mib-go-key")
+	for _, method := range []string{"AES-GCM", "AES-GCM-DET"} {
+		t.Run(method, func(t *testing.T) {
+			ct, h, err := EncryptBlock([]byte("X"), method, key, MaxBlockBytes)
+			if err != nil {
+				t.Fatalf("EncryptBlock(%s, 64MiB): %v", method, err)
+			}
+			if len(ct) != MaxBlockBytes+28 {
+				t.Fatalf("ciphertext len = %d, want %d", len(ct), MaxBlockBytes+28)
+			}
+			if BlockHash(ct) != h {
+				t.Fatalf("hash mismatch")
+			}
+			pt, err := DecryptBlockWithBlockSize(ct, method, key, MaxBlockBytes, 1)
+			if err != nil {
+				t.Fatalf("DecryptBlockWithBlockSize(%s, 64MiB): %v", method, err)
+			}
+			if string(pt) != "X" {
+				t.Fatalf("got %q, want X", pt)
+			}
+		})
+	}
+	// RSA at 64 MiB expands past MaxBlockBytes and must be rejected before encrypting.
+	if _, _, err := EncryptBlock([]byte("X"), "RSA", DefaultRSAKey, MaxBlockBytes); err == nil {
+		t.Fatalf("expected RSA with 64 MiB block_size to be rejected")
+	}
+	// Non-AEAD ciphers must reject +28 ciphertext lengths.
+	if _, err := DecryptBlockWithBlockSize(make([]byte, 16+28), "AES", key, 16, 1); err == nil {
+		t.Fatalf("expected AES to reject block_size+28 ciphertext")
+	}
+	if _, err := DecryptBlockWithBlockSize(make([]byte, 16+28), "SM4", key, 16, 1); err == nil {
+		t.Fatalf("expected SM4 to reject block_size+28 ciphertext")
+	}
+}
+
+func TestRSAKeyWrapPasswordAndMLKEMRoundTrip(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: x509.MarshalPKCS1PublicKey(&priv.PublicKey)})
+	privPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)})
+	payload := []byte("rsa-wrapped-secret-payload-0123456789")
+
+	// 1. Public-key-only wrap requests must be rejected before uploading anything.
+	ek, dk, err := GenerateMLKEMKeypair("ml-kem-768")
+	if err != nil {
+		t.Fatalf("GenerateMLKEMKeypair: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		opts EncryptOptions
+	}{
+		{"password_wrap_pubkey", EncryptOptions{Method: "RSA", BlockSize: 16, Key: pubPEM, WrapPassword: []byte("pw")}},
+		{"mlkem_wrap_pubkey", EncryptOptions{Method: "RSA", BlockSize: 16, Key: pubPEM, WrapKEMPublicKey: ek, WrapKEM: "ml-kem-768"}},
+	} {
+		u := &trackingUploader{pool: newMemPool()}
+		if _, _, err := EncryptStream(context.Background(), bytes.NewReader(payload), tc.opts, u); err == nil {
+			t.Fatalf("%s: expected error wrapping public-only RSA key", tc.name)
+		}
+		if u.uploadCalls.Load() != 0 {
+			t.Fatalf("%s: expected 0 uploads on rejected wrap, got %d", tc.name, u.uploadCalls.Load())
+		}
+	}
+
+	// 2. Public-key encrypt + external private-key decrypt (without wrapping) still works.
+	pubPool := newMemPool()
+	_, rawPub, err := EncryptStream(context.Background(), bytes.NewReader(payload), EncryptOptions{
+		Method:    "RSA",
+		BlockSize: 16,
+		Key:       pubPEM,
+	}, pubPool)
+	if err != nil {
+		t.Fatalf("EncryptStream RSA pubkey: %v", err)
+	}
+	parsedPub, err := ParseManifest(rawPub)
+	if err != nil {
+		t.Fatalf("ParseManifest RSA pubkey: %v", err)
+	}
+	rPub := NewReader(context.Background(), parsedPub, privPEM, pubPool, 0)
+	gotPub, err := io.ReadAll(rPub)
+	rPub.Close()
+	if err != nil || !bytes.Equal(gotPub, payload) {
+		t.Fatalf("public-key encrypt + external private-key decrypt failed: err=%v", err)
+	}
+
+	// 3. Private-key wrap via password: derives public key to encrypt, wraps private key, never writes plaintext PEM to manifest.
+	pwPool := newMemPool()
+	_, rawPW, err := EncryptStream(context.Background(), bytes.NewReader(payload), EncryptOptions{
+		Method:       "RSA",
+		BlockSize:    16,
+		Key:          privPEM,
+		WrapPassword: []byte("rsa-wrap-pass"),
+	}, pwPool)
+	if err != nil {
+		t.Fatalf("EncryptStream RSA password wrap: %v", err)
+	}
+	if bytes.Contains(rawPW, []byte("BEGIN RSA PRIVATE KEY")) {
+		t.Fatalf("manifest must not contain plaintext RSA private key")
+	}
+	parsedPW, err := ParseManifest(rawPW)
+	if err != nil {
+		t.Fatalf("ParseManifest RSA password wrap: %v", err)
+	}
+	rPW, err := NewReaderWithPassword(context.Background(), parsedPW, nil, []byte("rsa-wrap-pass"), pwPool, 0)
+	if err != nil {
+		t.Fatalf("NewReaderWithPassword: %v", err)
+	}
+	gotPW, err := io.ReadAll(rPW)
+	rPW.Close()
+	if err != nil || !bytes.Equal(gotPW, payload) {
+		t.Fatalf("RSA password wrap roundtrip failed: err=%v", err)
+	}
+
+	// 4. Private-key wrap via ML-KEM: derives public key to encrypt, wraps private key, decrypts with ML-KEM seed only.
+	kemPool := newMemPool()
+	_, rawKEM, err := EncryptStream(context.Background(), bytes.NewReader(payload), EncryptOptions{
+		Method:           "RSA",
+		BlockSize:        16,
+		Key:              privPEM,
+		WrapKEMPublicKey: ek,
+		WrapKEM:          "ml-kem-768",
+	}, kemPool)
+	if err != nil {
+		t.Fatalf("EncryptStream RSA ML-KEM wrap: %v", err)
+	}
+	if bytes.Contains(rawKEM, []byte("BEGIN RSA PRIVATE KEY")) {
+		t.Fatalf("manifest must not contain plaintext RSA private key")
+	}
+	parsedKEM, err := ParseManifest(rawKEM)
+	if err != nil {
+		t.Fatalf("ParseManifest RSA ML-KEM wrap: %v", err)
+	}
+	unwrappedKey, err := ResolveKey(nil, parsedKEM, dk)
+	if err != nil {
+		t.Fatalf("ResolveKey ML-KEM: %v", err)
+	}
+	rKEM := NewReader(context.Background(), parsedKEM, unwrappedKey, kemPool, 0)
+	gotKEM, err := io.ReadAll(rKEM)
+	rKEM.Close()
+	if err != nil || !bytes.Equal(gotKEM, payload) {
+		t.Fatalf("RSA ML-KEM wrap roundtrip failed: err=%v", err)
+	}
+}

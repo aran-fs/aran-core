@@ -36,11 +36,11 @@ internal fun parseMethod(method: String): AranMethod =
     AranMethod.entries.firstOrNull { it.wireName == method } ?: throw AranFormatException("Unsupported cipher: $method")
 
 internal fun validateCiphertextSize(size: Int) {
-    formatCheck(size in 1..AranLimits.MAX_BLOCK_BYTES, "Ciphertext size outside SDK limit")
+    formatCheck(size in 1..AranLimits.MAX_CIPHERTEXT_BYTES, "Ciphertext size outside SDK limit")
 }
 
 internal fun validatePlaintextSize(size: Int, method: AranMethod) {
-    validateCiphertextSize(size)
+    formatCheck(size in 1..AranLimits.MAX_BLOCK_BYTES, "Plaintext block_size outside SDK limit")
     val alignment = when (method) {
         AranMethod.AES -> 16
         AranMethod.BLOWFISH -> 8
